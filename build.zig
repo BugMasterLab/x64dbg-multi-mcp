@@ -60,14 +60,30 @@ pub fn build(b: *std.Build) void {
     b.default_step.dependOn(&install_x32.step);
     b.default_step.dependOn(&install_x64.step);
 
-    // ── Tests (host target, no Win32 deps) ───────────────────────────
-    const test_step = b.step("test", "Run unit tests");
-    const test_mod = b.createModule(.{
-        .root_source_file = b.path("src/mcp/json.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
+    const router = b.addExecutable(.{
+        .name = "x64dbg-mcp-router",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/router.zig"),
+            .target = x64_mod.resolved_target.?,
+            .optimize = optimize,
+        }),
     });
-    const unit_tests = b.addTest(.{ .root_module = test_mod });
-    const run_tests = b.addRunArtifact(unit_tests);
-    test_step.dependOn(&run_tests.step);
+    router.root_module.linkSystemLibrary("user32", .{});
+    // A desktop MCP client supplies pipes and may launch us without a console.
+    router.subsystem = .Windows;
+    const install_router = b.addInstallArtifact(router, .{
+        .dest_dir = .{ .override = .prefix },
+        .pdb_dir = .disabled,
+    });
+    b.default_step.dependOn(&install_router.step);
+
+    const test_step = b.step("test", "Run unit tests");
+    for ([_][]const u8{ "src/mcp/json.zig", "src/mcp/routed.zig", "src/instances.zig" }) |file| {
+        const unit_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(file),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    }
 }
