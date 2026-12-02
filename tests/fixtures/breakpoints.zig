@@ -4,7 +4,6 @@ const test_exception = 0xE0424242;
 extern "kernel32" fn RaiseException(u32, u32, u32, ?[*]const usize) callconv(.winapi) void;
 extern "kernel32" fn AddVectoredExceptionHandler(u32, *const fn (*const ExceptionPointers) callconv(.winapi) i32) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
-extern "kernel32" fn GetThreadId(std.os.windows.HANDLE) callconv(.winapi) u32;
 
 const ExceptionPointers = extern struct {
     record: *const extern struct { code: u32 },
@@ -37,15 +36,21 @@ export fn qa_bulk() callconv(.c) void {
     inline for (1..161) |value| total.* +%= value;
 }
 
+var worker_ready: std.Thread.ResetEvent = .{};
+
 fn idleWorker() void {
-    Sleep(30000);
+    qa_worker_tid = std.Thread.getCurrentId();
+    worker_ready.set();
+    Sleep(std.os.windows.INFINITE);
 }
 
 pub fn main() void {
     _ = AddVectoredExceptionHandler(1, handleException);
     const worker = std.Thread.spawn(.{}, idleWorker, .{}) catch return;
-    qa_worker_tid = GetThreadId(worker.getHandle());
     worker.detach();
+    // Windows delivers the thread creation debug event before this worker
+    // executes. Wait for that point before the first qa_tick breakpoint.
+    worker_ready.wait();
     const iteration: *volatile u32 = &qa_iteration;
     while (iteration.* < 160) {
         iteration.* += 1;

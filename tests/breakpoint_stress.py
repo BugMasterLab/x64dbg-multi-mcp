@@ -16,6 +16,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 from headless_integration import Client, alive, eventually, fixture_bytes, text
@@ -400,22 +401,32 @@ class Breakpoints(unittest.TestCase):
         original = selected()
         worker = int.from_bytes(fixture_bytes(self.pid, self.symbol("qa_worker_tid"), 4), "little")
         self.assertNotIn(worker, (0, original))
+        self.assertRegex(self.gui.call("GetThreads"), rf"\bTID={worker}\b")
         self.gui.call("SwitchThread", threadId=worker)
         self.assertEqual(selected(), worker)
         self.gui.call("SwitchThread", threadId=original)
         self.assertEqual(selected(), original)
         self.assertTrue(self.gui.result("SwitchThread", threadId=0xffffffff).get("isError"))
         open_thread = winfun(kernel, "OpenThread", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        suspend = winfun(kernel, "SuspendThread", wintypes.DWORD, wintypes.HANDLE)
-        resume = winfun(kernel, "ResumeThread", wintypes.DWORD, wintypes.HANDLE)
-        handle = open_thread(2, False, worker)
+        query = winfun(ctypes.WinDLL("ntdll"), "NtQueryInformationThread", wintypes.LONG, wintypes.HANDLE,
+                       wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), wintypes.ULONG, ctypes.POINTER(wintypes.ULONG))
+        handle = open_thread(0x0040, False, worker)  # THREAD_QUERY_INFORMATION
         self.assertTrue(handle, ctypes.get_last_error())
         self.addCleanup(close_handle, handle)
         def count():
-            previous = suspend(handle)
-            self.assertNotEqual(previous, 0xffffffff)
-            self.assertEqual(resume(handle), previous + 1)
-            return previous
+            # TitanEngine briefly suspends threads while the GUI refreshes their
+            # register displays. Measure the settled Windows count without changing it.
+            value = wintypes.ULONG()
+            deadline = time.monotonic() + 3
+            last, since = None, 0
+            while time.monotonic() < deadline:
+                self.assertEqual(query(handle, 35, ctypes.byref(value), ctypes.sizeof(value), None), 0)
+                if value.value != last:
+                    last, since = value.value, time.monotonic()
+                elif time.monotonic() - since >= 0.1:
+                    return last
+                time.sleep(0.01)
+            self.fail(f"ThreadSuspendCount did not stabilize for worker {worker}")
         baseline = count()
         self.gui.call("SuspendThread", threadId=worker)
         self.assertEqual(count(), baseline + 1)
