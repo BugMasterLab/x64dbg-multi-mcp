@@ -52,7 +52,8 @@ def main():
         raise FileNotFoundError("Chinese GUI translation is missing")
     runtime_files = sorted(path for path in args.runtime.rglob("*") if path.is_file())
     for path in runtime_files:
-        if path.name.lower() == "mcp_config.json" or path.suffix.lower() in {".ini", ".dd32", ".dd64", ".dmp", ".log"}:
+        if (path.name.lower() in {"mcp_config.json", "x32dbg.ini", "x64dbg.ini", "x96dbg.ini"}
+                or path.suffix.lower() in {".dd32", ".dd64", ".dmp", ".log"}):
             raise ValueError(f"Expected a clean upstream release directory, found {path.name}")
 
     commit = git(PROJECT, "rev-parse", "HEAD").decode().strip()
