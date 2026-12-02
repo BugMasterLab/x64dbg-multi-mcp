@@ -11,6 +11,7 @@ const instance = @import("../core/instance_server.zig");
 
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+extern "kernel32" fn GetThreadId(handle: std.os.windows.HANDLE) callconv(.winapi) u32;
 
 pub const ToolResult = struct {
     text: []const u8,
@@ -1219,11 +1220,29 @@ fn searchForStrings(params: ?std.json.Value, out: []u8) ToolResult {
         return errResult(out, "Error: searchText is required.");
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
 
-    var cmd_buf: [512]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "findall 0, \"{s}\"\x00", .{text}) catch
-        return errResult(out, "Error: search text too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Search command executed. Check the reference view for results." else "Search failed."});
+    if (text.len == 0) return errResult(out, "Error: searchText must contain at least one character.");
+    const encoding = getParamStr(params, "encoding") orelse "UTF-8";
+    var wide: [480]u16 = undefined;
+    const bytes = if (std.ascii.eqlIgnoreCase(encoding, "UTF-16")) blk: {
+        const len = std.unicode.calcUtf16LeLen(text) catch return errResult(out, "Error: Invalid text.");
+        if (len > wide.len) return errResult(out, "Error: Search text too long.");
+        _ = std.unicode.utf8ToUtf16Le(&wide, text) catch return errResult(out, "Error: Invalid UTF-8.");
+        break :blk std.mem.sliceAsBytes(wide[0..len]);
+    } else if (std.ascii.eqlIgnoreCase(encoding, "UTF-8")) text else return errResult(out, "Error: Expected UTF-8 or UTF-16.");
+    // findall is confined to one allocated region. findallmem accepts an
+    // encoded byte pattern and populates a reference row for each match.
+    if (bytes.len > 480) return errResult(out, "Error: Search pattern exceeds 480 encoded bytes.");
+    if (!debuggerCommand("findallmem 0, {s}", .{std.fmt.fmtSliceHexUpper(bytes)})) return errResult(out, "Error: String search failed.");
+    const count = bridge.valFromString("$result");
+    var pos = fmtResult(out, "Matches: {d}\n", .{count}).text.len;
+    for (0..@min(count, 100)) |i| {
+        var buf: [48]u8 = undefined;
+        const expr = std.fmt.bufPrintZ(&buf, "ref.addr({X})", .{i}) catch unreachable;
+        const line = std.fmt.bufPrint(out[pos..], "0x{X}\n", .{bridge.valFromString(expr)}) catch break;
+        pos += line.len;
+    }
+    if (count > 100) pos += result(out[pos..], "The reference view contains the remaining matches.").text.len;
+    return .{ .text = out[0..pos] };
 }
 
 // ── ReadMemory ──────────────────────────────────────────────────────
@@ -1996,14 +2015,7 @@ fn getThreads(_: ?std.json.Value, out: []u8) ToolResult {
 
 // ── SwitchThread ───────────────────────────────────────────────────
 fn switchThread(params: ?std.json.Value, out: []u8) ToolResult {
-    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    const tid = getParamInt(params, "threadId") orelse
-        return errResult(out, "Error: threadId is required.");
-    var cmd_buf: [64]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "switchthread .{d}\x00", .{tid}) catch
-        return errResult(out, "Error: invalid threadId.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Thread switched." else "Failed to switch thread."});
+    return threadCommand(params, out, "switchthread", "Thread switched.");
 }
 
 fn threadCommand(params: ?std.json.Value, out: []u8, comptime command: []const u8, success: []const u8) ToolResult {
@@ -2043,8 +2055,8 @@ fn assemble(params: ?std.json.Value, out: []u8) ToolResult {
     var cmd_buf: [512]u8 = undefined;
     const cmd = std.fmt.bufPrint(&cmd_buf, "asm {s}, {s}\x00", .{ addr_str, instr }) catch
         return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Assembled successfully." else "Assembly failed."});
+    if (!bridge.cmdExecDirect(@ptrCast(cmd.ptr))) return errResult(out, "Error: Assembly failed.");
+    return result(out, "Assembled successfully.");
 }
 
 // ── GetImports ─────────────────────────────────────────────────────
@@ -2250,9 +2262,7 @@ fn setMemoryBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
 
 // ── GetPatches ─────────────────────────────────────────────────────
 fn getPatches(_: ?std.json.Value, out: []u8) ToolResult {
-    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    const ok = bridge.cmdExec("patchlist\x00");
-    return fmtResult(out, "{s}", .{if (ok) "Patch list displayed in x64dbg Patches window." else "Command failed."});
+    return patchList(out, false);
 }
 
 fn patchList(out: []u8, restore: bool) ToolResult {
@@ -3115,12 +3125,15 @@ fn dumpMemory(params: ?std.json.Value, out: []u8) ToolResult {
         return errResult(out, "Error: size is required.");
     const file_path = getParamStr(params, "filePath") orelse
         return errResult(out, "Error: filePath is required.");
-
-    var cmd_buf: [512]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "savedata \"{s}\", {s}, {d}\x00", .{ file_path, addr_str, size }) catch
-        return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Memory dumped to file." else "Failed to dump memory."});
+    const addr = resolveAddr(addr_str);
+    const length = std.math.cast(usize, size) orelse 0;
+    if (addr == 0 or length == 0 or length - 1 > std.math.maxInt(usize) - addr)
+        return errResult(out, "Error: Invalid dump address or size.");
+    if (file_path.len == 0 or std.mem.indexOfAny(u8, file_path, "\"\x00\r\n") != null)
+        return errResult(out, "Error: Invalid output path.");
+    if (!debuggerCommand("savedata \"{s}\", 0x{X}, 0x{X}", .{ file_path, addr, length }))
+        return errResult(out, "Error: Failed to dump the requested memory to file.");
+    return fmtResult(out, "Dumped {d} bytes.", .{length});
 }
 
 // ── AllocateMemory ────────────────────────────────────────────────
@@ -3408,26 +3421,12 @@ fn listSymbols(params: ?std.json.Value, out: []u8) ToolResult {
 
 // ── SuspendThread ─────────────────────────────────────────────────
 fn suspendThread(params: ?std.json.Value, out: []u8) ToolResult {
-    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    const tid = getParamInt(params, "threadId") orelse
-        return errResult(out, "Error: threadId is required.");
-    var cmd_buf: [64]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "suspendthread {d}\x00", .{tid}) catch
-        return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Thread suspended." else "Error: Failed to suspend thread."});
+    return threadCommand(params, out, "suspendthread", "Thread suspended.");
 }
 
 // ── ResumeThread ──────────────────────────────────────────────────
 fn resumeThread(params: ?std.json.Value, out: []u8) ToolResult {
-    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    const tid = getParamInt(params, "threadId") orelse
-        return errResult(out, "Error: threadId is required.");
-    var cmd_buf: [64]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "resumethread {d}\x00", .{tid}) catch
-        return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Thread resumed." else "Error: Failed to resume thread."});
+    return threadCommand(params, out, "resumethread", "Thread resumed.");
 }
 
 // ── SetBookmark ───────────────────────────────────────────────────
@@ -3718,9 +3717,7 @@ fn getDumpableRegions(_: ?std.json.Value, out: []u8) ToolResult {
 
 // ── RestorePatches ────────────────────────────────────────────────
 fn restorePatches(_: ?std.json.Value, out: []u8) ToolResult {
-    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    const ok = bridge.cmdExec("patchrestore\x00");
-    return fmtResult(out, "{s}", .{if (ok) "All patches restored to original bytes." else "Error: Failed to restore patches."});
+    return patchList(out, true);
 }
 
 // ── SetExceptionBreakpoint ───────────────────────────────────────
