@@ -37,3 +37,9 @@ foreach ($arch in 'x32','x64') {
 }
 python tests/headless_integration.py --runtime ../x64dbg-runtime --dist dist --zig zig --session-pairs 4
 ```
+
+## v2.0.0 发布复核
+
+GitHub 的 Windows runner 在使用 8.3 短名的临时目录中暴露了 `UnexpectedTargetPath`。无头宿主现在通过 Windows 查询进程映像路径。路由器持有最初读取 PE 的文件句柄，用卷标识和 128 位文件 ID 核对暂停目标。集成测试用带中文名的硬链接和 `\\?\` 路径启动同一文件，单测也覆盖内容相同的两个不同文件。
+
+按提交排查时，`b1e4d12` 和 `afcf621` 两个中间版本缺少 `GetThreadId` 声明。后续的 `af2d89c` 包含该声明，已单独检出并通过双架构编译。

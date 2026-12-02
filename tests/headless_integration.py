@@ -184,7 +184,7 @@ class Integration(unittest.TestCase):
             self.assertFalse(result.get("isError"), text(result))
             s = result["structuredContent"]
             self.assertEqual((s["mode"], s["arch"], s["state"], s["owned"]), ("headless", arch, "PAUSED", True))
-            self.assertEqual(Path(s["path"]), path)
+            self.assertTrue(path.samefile(s["path"]), (path, s["path"]))
             self.assertTrue(Path(s["log_path"]).is_file())
             sessions.append(s)
         return sessions
@@ -316,7 +316,7 @@ class Integration(unittest.TestCase):
         second_path = self.local / "second.exe"
         shutil.copy2(self.fixtures["x32"], second_path)
         load_gui_fixture(port, token, second_path)
-        second = eventually(lambda: s if (s := gui_target()) and Path(s["path"]) == second_path else None)
+        second = eventually(lambda: s if (s := gui_target()) and second_path.samefile(s["path"]) else None)
         self.assertNotEqual(first["instance_id"], second["instance_id"])
         self.assertNotEqual(first["target_pid"], second["target_pid"])
         self.assertIn("StaleInstanceId", text(self.c.call("GetCurrentAddress", instance_id=first["instance_id"])))
@@ -453,8 +453,12 @@ class Integration(unittest.TestCase):
                 self.assertEqual(result["structuredContent"], {"closed": True, "instance_id": session["instance_id"]})
 
     def test_simultaneous_open_and_instance_auth(self):
-        ids = [self.c.start("open_headless", path=str(self.fixtures["x64"])) for _ in range(2)]
-        first, second = [self.c.response(i)["structuredContent"] for i in ids]
+        target = self.fixtures["x64"]
+        alias = self.local / "同一目标.exe"
+        alias.hardlink_to(target)
+        extended_alias = Path("\\\\?\\" + str(alias.resolve()))
+        first, second = self.open_targets([("x64", target), ("x64", extended_alias)])
+        self.assertTrue(target.samefile(second["path"]))
         self.assertNotEqual(first["host_pid"], second["host_pid"])
         self.assertEqual(len(self.c.instances()), 2)
         key = first["instance_id"].split(".")[0]

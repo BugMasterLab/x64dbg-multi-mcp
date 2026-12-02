@@ -172,7 +172,11 @@ pub const Manager = struct {
     }
 
     pub fn open(self: *Manager, a: Allocator, path: []const u8, cancel: *const Cancel, log_path: *?[]const u8) !ins.Status {
-        const arch = try host.executableArch(path);
+        if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null)
+            return error.ExpectedAbsoluteExecutablePath;
+        const requested = try std.fs.openFileAbsolute(path, .{});
+        defer requested.close();
+        const arch = try host.executableArch(requested);
         const target = try std.fs.cwd().realpathAlloc(a, path);
         const exe = try std.fs.path.join(a, &.{ self.runtime, @tagName(arch), "headless.exe" });
         std.fs.cwd().access(exe, .{}) catch return error.HeadlessHostMissing;
@@ -207,7 +211,15 @@ pub const Manager = struct {
                 if (r.host_pid != child.pid or r.created != created or r.arch != arch or r.mode != .headless) continue;
                 const s = probe(tmp, r, cancel) catch continue;
                 if (s.state != .PAUSED or s.target_pid == null or s.path == null) continue;
-                if (!std.os.windows.eqlIgnoreCaseWtf8(s.path.?, target)) return error.UnexpectedTargetPath;
+                const reported = try std.fs.openFileAbsolute(s.path.?, .{});
+                defer reported.close();
+                // Some providers do not expose file IDs. An exact canonical
+                // path still identifies the usual local or network executable.
+                const matches = ins.sameFile(requested, reported) catch std.mem.eql(u8, target, s.path.?);
+                if (!matches) {
+                    log.writer().print("\nRequested image: {s}\nReported image: {s}\n", .{ target, s.path.? }) catch {};
+                    return error.UnexpectedTargetPath;
+                }
                 var ready = s;
                 ready.instance_id = try a.dupe(u8, s.instance_id);
                 ready.path = try a.dupe(u8, s.path.?);

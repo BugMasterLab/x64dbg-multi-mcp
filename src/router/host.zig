@@ -2,11 +2,7 @@ const std = @import("std");
 const win = std.os.windows;
 const instances = @import("../instances.zig");
 
-pub fn executableArch(path: []const u8) !instances.Arch {
-    if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null)
-        return error.ExpectedAbsoluteExecutablePath;
-    const file = try std.fs.openFileAbsolute(path, .{});
-    defer file.close();
+pub fn executableArch(file: std.fs.File) !instances.Arch {
     var dos: [64]u8 = undefined;
     if (try file.preadAll(&dos, 0) != dos.len or !std.mem.eql(u8, dos[0..2], "MZ"))
         return error.InvalidPE;

@@ -98,6 +98,28 @@ pub fn read(a: std.mem.Allocator, dir: std.fs.Dir, key: []const u8) !Record {
 
 extern "kernel32" fn GetProcessTimes(win.HANDLE, *win.FILETIME, *win.FILETIME, *win.FILETIME, *win.FILETIME) callconv(.winapi) win.BOOL;
 extern "kernel32" fn OpenProcess(u32, win.BOOL, u32) callconv(.winapi) ?win.HANDLE;
+extern "kernel32" fn QueryFullProcessImageNameW(win.HANDLE, u32, [*]u16, *u32) callconv(.winapi) win.BOOL;
+
+pub fn processImagePath(a: std.mem.Allocator, pid: u32) ![]const u8 {
+    const process = OpenProcess(0x1000, 0, pid) orelse return error.ProcessQueryFailed;
+    defer win.CloseHandle(process);
+    var path: [win.PATH_MAX_WIDE]u16 = undefined;
+    var size: u32 = path.len;
+    if (QueryFullProcessImageNameW(process, 0, &path, &size) == 0) return error.ProcessQueryFailed;
+    return std.unicode.wtf16LeToWtf8Alloc(a, path[0..size]);
+}
+
+const FileId = extern struct { volume: u64, id: [16]u8 };
+extern "kernel32" fn GetFileInformationByHandleEx(win.HANDLE, win.FILE_INFO_BY_HANDLE_CLASS, *FileId, u32) callconv(.winapi) win.BOOL;
+
+pub fn sameFile(left: std.fs.File, right: std.fs.File) !bool {
+    var a: FileId = undefined;
+    var b: FileId = undefined;
+    if (GetFileInformationByHandleEx(left.handle, .FileIdInfo, &a, @sizeOf(FileId)) == 0 or
+        GetFileInformationByHandleEx(right.handle, .FileIdInfo, &b, @sizeOf(FileId)) == 0)
+        return error.FileIdentityUnavailable;
+    return a.volume == b.volume and std.mem.eql(u8, &a.id, &b.id);
+}
 
 pub fn processCreation(handle: win.HANDLE) !u64 {
     var start: win.FILETIME = undefined;
@@ -182,4 +204,18 @@ test "a live host PID with a different creation time is a stale registration" {
     try std.testing.expect(!dead(r));
     r.created ^= 1;
     try std.testing.expect(dead(r));
+}
+
+test "Windows file identity distinguishes separate files from another open of the same file" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first = try tmp.dir.createFile("sample", .{ .read = true });
+    defer first.close();
+    const alias = try tmp.dir.openFile(".\\sample", .{});
+    defer alias.close();
+    const other = try tmp.dir.createFile("other", .{ .read = true });
+    defer other.close();
+    try std.testing.expect(try sameFile(first, alias));
+    try std.testing.expect(!try sameFile(first, other));
 }

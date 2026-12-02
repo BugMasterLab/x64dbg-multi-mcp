@@ -243,6 +243,9 @@ fn status(a: std.mem.Allocator) !instances.Status {
         const pid = bridge.DbgGetProcessId();
         if (pid != 0) {
             s.target_pid = pid;
+            // Headless sessions open executables. Use the process image's Win32
+            // path even when the engine callback uses a device or short name.
+            if (record.mode == .headless) s.path = instances.processImagePath(a, pid) catch path;
             if (bridge.isRunning()) s.state = .RUNNING else if (paused) s.state = .PAUSED;
         }
     }
