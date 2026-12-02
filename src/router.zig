@@ -176,7 +176,7 @@ fn handle(manager: *management.Manager, slots: []Slot, a: Allocator, line: []con
     if (eql(u8, method, "initialize")) return reply(a, id, .{
         .protocolVersion = version(params),
         .capabilities = .{ .tools = struct {}{} },
-        .serverInfo = .{ .name = "x64dbg-mcp-router", .version = "1.0.0" },
+        .serverInfo = .{ .name = "x64dbg-mcp-router", .version = @import("package_info").version },
     });
     if (eql(u8, method, "ping")) return reply(a, id, struct {}{});
     if (eql(u8, method, "tools/list")) return reply(a, id, .{ .tools = try toolList(a) });

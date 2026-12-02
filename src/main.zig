@@ -9,7 +9,7 @@ const icons = @import("resources/icons.zig");
 const tools_mod = @import("mcp/tools.zig");
 
 const PLUGIN_NAME = "x64dbg-MCP Server";
-const PLUGIN_VERSION = 1;
+const PLUGIN_VERSION = @import("package_info").major;
 
 var plugin_handle: c_int = 0;
 var main_menu: c_int = 0;

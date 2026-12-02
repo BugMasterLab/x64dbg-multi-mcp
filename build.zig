@@ -2,6 +2,13 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const package = std.zon.parse.fromSlice(struct { version: []const u8 }, b.allocator, @embedFile("build.zig.zon"), null, .{
+        .ignore_unknown_fields = true,
+    }) catch @panic("Invalid package manifest");
+    const version = std.SemanticVersion.parse(package.version) catch @panic("Invalid package version");
+    const package_info = b.addOptions();
+    package_info.addOption([]const u8, "version", package.version);
+    package_info.addOption(i32, "major", @intCast(version.major));
 
     // ── x32 plugin (.dp32) ──────────────────────────────────────────
     const x32_mod = b.createModule(.{
@@ -13,6 +20,7 @@ pub fn build(b: *std.Build) void {
         }),
         .optimize = optimize,
     });
+    x32_mod.addOptions("package_info", package_info);
     x32_mod.linkSystemLibrary("kernel32", .{});
     x32_mod.linkSystemLibrary("ws2_32", .{});
     x32_mod.linkSystemLibrary("user32", .{});
@@ -40,6 +48,7 @@ pub fn build(b: *std.Build) void {
         }),
         .optimize = optimize,
     });
+    x64_mod.addOptions("package_info", package_info);
     x64_mod.linkSystemLibrary("kernel32", .{});
     x64_mod.linkSystemLibrary("ws2_32", .{});
     x64_mod.linkSystemLibrary("user32", .{});
@@ -68,6 +77,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    router.root_module.addOptions("package_info", package_info);
     router.root_module.linkSystemLibrary("user32", .{});
     // A desktop MCP client supplies pipes and may launch us without a console.
     router.subsystem = .Windows;
