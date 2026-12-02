@@ -86,4 +86,13 @@ pub fn build(b: *std.Build) void {
         }) });
         test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     }
+
+    const integration = b.step("test-integration", "Exercise x32/x64 headless and GUI hosts on Windows");
+    if (b.option([]const u8, "x64dbg-dir", "Path to the extracted x64dbg release")) |runtime| {
+        const run = b.addSystemCommand(&.{"python"});
+        run.addFileArg(b.path("tests/headless_integration.py"));
+        run.addArgs(&.{ "--runtime", runtime, "--dist", b.getInstallPath(.prefix, ""), "--zig", b.graph.zig_exe });
+        run.step.dependOn(b.getInstallStep());
+        integration.dependOn(&run.step);
+    } else integration.dependOn(&b.addFail("Pass -Dx64dbg-dir=<release directory containing x32 and x64>").step);
 }
