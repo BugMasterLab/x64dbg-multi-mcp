@@ -1,0 +1,72 @@
+diff --git a/src/dbg/breakpoint.cpp b/src/dbg/breakpoint.cpp
+index c2aebd6..fdba601 100644
+--- a/src/dbg/breakpoint.cpp
++++ b/src/dbg/breakpoint.cpp
+@@ -12,6 +12,7 @@
+ #include "debugger.h"
+ #include "exception.h"
+ #include <algorithm>
++#include <tuple>
+ 
+ typedef std::pair<BP_TYPE, duint> BreakpointKey;
+ static std::map<BreakpointKey, BREAKPOINT> breakpoints;
+@@ -1150,36 +1151,42 @@ static __forceinline bool BpRefOperation(const BP_REF & Ref, Func && func)
+ std::vector<BP_REF> BpRefList()
+ {
+     SHARED_ACQUIRE(LockBreakpoints);
++    using Entry = decltype(breakpoints)::value_type;
++    std::vector<const Entry*> ordered;
++    ordered.reserve(breakpoints.size());
++    for(const auto & entry : breakpoints)
++        ordered.push_back(&entry);
++    std::sort(ordered.begin(), ordered.end(), [](const Entry* a, const Entry* b)
++    {
++        const auto & left = a->second;
++        const auto & right = b->second;
++        return std::tie(left.type, left.module, left.addr) < std::tie(right.type, right.module, right.addr);
++    });
++
+     std::vector<BP_REF> result;
+-    result.reserve(breakpoints.size());
+-    for(auto & itr : breakpoints)
++    result.reserve(ordered.size());
++    for(const auto* entry : ordered)
+     {
+-        const auto & bp = itr.second;
++        // BpFromRef uses the stored map key. Preserve it even while module
++        // information is changing during a session transition.
++        const auto & key = entry->first;
+         BP_REF ref = {};
+-        switch(bp.type)
++        ref.type = BpTypeToBridge(key.first);
++        switch(key.first)
+         {
+         case BPDLL:
+-            BpRefDll(ref, bp.module.c_str());
++            ref.module = key.second;
+             break;
+         case BPEXCEPTION:
+-            BpRefException(ref, (unsigned int)bp.addr);
++            ref.offset = key.second;
+             break;
+         default:
+-            ref.type = BpTypeToBridge(bp.type);
+-            ref.module = ModHashFromName(bp.module.c_str());
+-            ref.offset = bp.addr;
++            ref.offset = entry->second.addr;
++            ref.module = key.second - ref.offset;
+             break;
+         }
+-        // This is the invariant for the breakpoint key.
+-        assert(bp.type == itr.first.first && ref.module + ref.offset == itr.first.second);
+         result.push_back(ref);
+     }
+-    std::sort(result.begin(), result.end(), [](const BP_REF & a, const BP_REF & b)
+-    {
+-        auto bpA = BpFromRef(a);
+-        auto bpB = BpFromRef(b);
+-        return std::make_tuple(bpA->type, bpA->module, bpA->addr) < std::make_tuple(bpB->type, bpB->module, bpB->addr);
+-    });
+     return result;
+ }
+ 
