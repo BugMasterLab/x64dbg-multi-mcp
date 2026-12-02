@@ -1,0 +1,184 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "On main, publish this version after verification (for example v2.0.0). Leave empty for a test build."
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  X64DBG_REV: f3d3994e8e66f5ea9b605b831253209a522934d0
+  TRANSLATIONS_REV: c9d6d885a8152a8ba5e1ed4311ff8311cc870ee8
+
+jobs:
+  engine:
+    name: Build x64dbg (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [x86, x64]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: x64dbg/x64dbg
+          ref: ${{ env.X64DBG_REV }}
+          path: engine
+          submodules: recursive
+          persist-credentials: false
+      - uses: TheMrMilchmann/setup-msvc-dev@79dac248aac9d0059f86eae9d8b5bfab4e95e97c # v4.0.0
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Build the patched runtime
+        working-directory: engine
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git apply ../patches/x64dbg-breakpoint-list.patch
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_UNITY_BUILD=ON -DCMAKE_UNITY_BUILD_BATCH_SIZE=6 -DCMKR_SKIP_GENERATION=ON -DX64DBG_RELEASE=OFF
+          cmake --build build
+      - if: matrix.arch == 'x64'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: x64dbg/translations
+          ref: ${{ env.TRANSLATIONS_REV }}
+          path: translations
+          persist-credentials: false
+      - name: Compile GUI translations
+        if: matrix.arch == 'x64'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $qtDir = ((Select-String -Path engine/build/CMakeCache.txt -Pattern '^Qt5_DIR:PATH=(.+)$').Matches[0]).Groups[1].Value
+          $lrelease = (Resolve-Path "$qtDir/../../../bin/lrelease.exe").Path
+          $dest = New-Item -ItemType Directory -Force engine/bin/translations
+          Get-ChildItem translations/x64dbg_*.ts | ForEach-Object {
+            & $lrelease $_.FullName -qm (Join-Path $dest.FullName ($_.BaseName + '.qm'))
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: engine-${{ matrix.arch }}
+          path: engine/bin/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 2
+
+  package:
+    name: Package and test the Windows ZIP
+    needs: engine
+    runs-on: windows-latest
+    outputs:
+      commit: ${{ steps.revision.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: revision
+        run: |
+          "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: x64dbg/x64dbg
+          ref: ${{ env.X64DBG_REV }}
+          path: engine
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: x64dbg/translations
+          ref: ${{ env.TRANSLATIONS_REV }}
+          path: translations
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: engine-*
+          merge-multiple: true
+          path: engine/bin
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.14.0
+      - name: Build router and plugins, assemble distribution
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git -C engine apply ../patches/x64dbg-breakpoint-list.patch
+          cmake -P engine/cmake/release.cmake
+          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build -Doptimize=ReleaseSafe --prefix dist
+          $tagArgs = @()
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $tagArgs = @('--tag', $env:GITHUB_REF_NAME) }
+          elseif ($env:REQUESTED_TAG) { $tagArgs = @('--tag', $env:REQUESTED_TAG) }
+          python scripts/package_release.py --engine engine --translations translations --runtime engine/release/release --dist dist --out assets @tagArgs
+      - name: Verify checksums and debug with the extracted ZIP
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($line in Get-Content assets/SHA256SUMS.txt) {
+            $hash, $name = $line -split '  ', 2
+            if ((Get-FileHash "assets/$name").Hash -ne $hash) { throw "Checksum mismatch for $name" }
+          }
+          $zip = Get-Item assets/*-windows-x64.zip
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath unpacked
+          python tests/headless_integration.py --runtime unpacked --dist unpacked --zig zig --session-pairs 4
+          foreach ($arch in 'x32','x64') {
+            python tests/breakpoint_stress.py --arch $arch --runtime unpacked --zig zig
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the verified assets
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch && inputs.release_tag != '')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-assets
+          path: assets
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+          BUILT_COMMIT: ${{ needs.package.outputs.commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd assets && sha256sum -c SHA256SUMS.txt)
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$BUILT_COMMIT" --silent
+          fi
+          [[ $(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha) == "$BUILT_COMMIT" ]]
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ $draft == false ]]; then
+              gh release download "$TAG" --dir "$RUNNER_TEMP/published"
+              (cd "$RUNNER_TEMP/published" && sha256sum -c SHA256SUMS.txt)
+              exit 0
+            fi
+          else
+            cat > "$RUNNER_TEMP/notes.md" <<EOF
+          在 64 位 Windows 上下载 \`x64dbg-multi-mcp-${TAG}-windows-x64.zip\` 并解压。包内包含 stdio 路由器、x32/x64 插件和匹配的调试器。安装命令、多实例示例和 GUI 配置见 [中文部署指南](https://github.com/${GH_REPO}/blob/${TAG}/README.md#deployment)。
+
+          \`SHA256SUMS.txt\` 可用于验证两个压缩包。\`x64dbg-patched-source-${TAG}.zip\` 包含构建本版调试器所用的源码、子模块及翻译源文件。
+          EOF
+            gh release create "$TAG" --verify-tag --draft --title "x64dbg Multi MCP $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          gh release upload "$TAG" assets/* --clobber
+          gh release edit "$TAG" --draft=false --latest
