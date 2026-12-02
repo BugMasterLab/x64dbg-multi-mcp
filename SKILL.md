@@ -2,6 +2,14 @@
 
 You are controlling x64dbg through MCP tools.
 
+## Local stdio router
+
+When `list_instances` is available, use it to identify the target. `open_headless` takes an absolute Windows executable path and returns a paused session. Pass its `instance_id` to diagnostics when multiple hosts are open. If the target changes, refresh the instance list. Use `WaitForEvent` for queued events and `GetDebugState` for the current PID and instruction address. `close_headless` releases a session owned by this client.
+
+`SetBreakpoint` and `DeleteBreakpoint` take `target` as a numeric address, hex string, `cip`, or `module:export`. `ListBreakpoints` lists the selected session's breakpoints. `run` resumes that session and returns its next pause address, timeout, or exit. The debugger may pause at the program entry before reaching a requested breakpoint.
+
+## Standalone HTTP and SSE workflow
+
 **Transport matters:**
 - **SSE clients** receive push notifications for debugger events (breakpoints, exceptions, state changes) in real time.
 - **HTTP clients** must poll — call `WaitForEvent` to long-poll for events, or read the `[state]` and `[event:*]` lines included in every tool response.
@@ -121,7 +129,7 @@ WaitForEvent (timeoutMs: 120000)  — keep watching
 
 ---
 
-## Rule 4: All 84 Tools Reference
+## Rule 4: Standalone HTTP and SSE tool reference (80 tools)
 
 Every tool response includes a `[state]` line showing current debugger status and any `[event:*]` lines with queued events. You always know where you are.
 
