@@ -33,8 +33,9 @@ $name = "x64dbg-multi-mcp-$tag-windows-x64.zip"
 $download = Join-Path $env:TEMP $name
 $asset = $release.assets | Where-Object name -eq $name
 $checks = $release.assets | Where-Object name -eq 'SHA256SUMS.txt'
-Invoke-WebRequest $asset.browser_download_url -OutFile $download -UseBasicParsing
-$sums = (Invoke-WebRequest $checks.browser_download_url -UseBasicParsing).Content
+$headers = @{ Accept = 'application/octet-stream'; 'X-GitHub-Api-Version' = '2022-11-28' }
+Invoke-WebRequest -Uri $asset.url -Headers $headers -OutFile $download -UseBasicParsing
+$sums = (Invoke-WebRequest -Uri $checks.url -Headers $headers -UseBasicParsing).Content
 if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
 $line = $sums -split '\r?\n' | Where-Object { $_.EndsWith("  $name") }
 if (!$line -or (Get-FileHash $download -Algorithm SHA256).Hash -ne ($line -split '  ')[0]) {
