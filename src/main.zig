@@ -354,6 +354,7 @@ fn logAndPush(msg: []const u8) void {
 fn cbInitDebug(_: bridge.CBTYPE, info: *anyopaque) callconv(.c) void {
     const cb: *bridge.PLUG_CB_INITDEBUG = @ptrCast(@alignCast(info));
     const path = std.mem.span(cb.szFileName);
+    tools_mod.resetStartupHardware();
     instance.changeTarget(path);
 
     logAndPush("[x64dbg-MCP Server] Debug session started.\x00");
@@ -383,6 +384,7 @@ fn cbExitThread(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
 }
 
 fn cbSystemBreakpoint(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
+    tools_mod.at_system_breakpoint.store(true, .release);
     logAndPush("[x64dbg-MCP Server] System breakpoint.\x00");
     mcp.notifyEvent("info", "System breakpoint hit.");
 }
@@ -441,12 +443,14 @@ fn cbBreakpoint(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
 }
 
 fn cbPauseDebug(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
+    tools_mod.checkStartupHardware();
     instance.observePause();
     logAndPush("[x64dbg-MCP Server] Debugger paused.\x00");
     mcp.notifyEvent("info", "Debugger paused. Target is now PAUSED. Call GetDebugState to inspect.");
 }
 
 fn cbResumeDebug(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
+    tools_mod.at_system_breakpoint.store(false, .release);
     logAndPush("[x64dbg-MCP Server] Debugger resumed.\x00");
     mcp.notifyEvent("info", "Debugger resumed. Target is now RUNNING.");
 }

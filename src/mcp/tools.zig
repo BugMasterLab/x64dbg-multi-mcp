@@ -2169,6 +2169,37 @@ fn getExports(params: ?std.json.Value, out: []u8) ToolResult {
 }
 
 // ── SetHardwareBreakpoint ──────────────────────────────────────────
+pub var at_system_breakpoint = std.atomic.Value(bool).init(false);
+var check_startup_slots = std.atomic.Value(bool).init(false);
+
+pub fn resetStartupHardware() void {
+    at_system_breakpoint.store(false, .release);
+    check_startup_slots.store(false, .release);
+}
+
+pub fn checkStartupHardware() void {
+    if (!check_startup_slots.load(.acquire) or at_system_breakpoint.load(.acquire)) return;
+    // The Windows loader can restore a saved thread context between the system
+    // breakpoint and program entry. TitanEngine still lists those slots as armed.
+    const f = bridge.DbgGetBpList orelse return;
+    var list: bridge.BPMAP = undefined;
+    if (f(BP_HARDWARE, &list) <= 0) {
+        check_startup_slots.store(false, .release);
+        return;
+    }
+    defer if (bridge.BridgeFree) |free| free(@ptrCast(list.bp));
+    const slots = [_][*:0]const u8{ "dr0", "dr1", "dr2", "dr3" };
+    for (list.bp[0..@intCast(list.count)]) |*bp| {
+        if (bp.enabled == 0 or bp.slot >= slots.len) continue;
+        const mask = @as(usize, 3) << @intCast(2 * bp.slot);
+        if (bridge.valFromString("dr7") & mask != 0 and bridge.valFromString(slots[bp.slot]) == bp.addr) continue;
+        if (!debuggerCommand("bphwd 0x{X}", .{bp.addr}) or !debuggerCommand("bphwe 0x{X}", .{bp.addr}))
+            bridge.logPuts("[x64dbg-MCP Server] Could not re-arm a startup hardware breakpoint.");
+    }
+    if (bridge.valFromString("mod.base(cip)") == bridge.valFromString("mod.main()"))
+        check_startup_slots.store(false, .release);
+}
+
 fn setHardwareBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
     var addr_buf: [32]u8 = undefined;
@@ -2177,13 +2208,21 @@ fn setHardwareBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
     const bp_type = getParamStr(params, "type") orelse "x";
     const size = getParamInt(params, "size") orelse 1;
     const addr = resolveAddr(addr_str);
-    var cmd_buf: [256]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "bphws {s}, {s}, {d}\x00", .{ addr_str, bp_type, size }) catch
-        return errResult(out, "Error: input too long.");
-    if (!bridge.cmdExec(@ptrCast(cmd.ptr)))
-        return errResult(out, "Error: Failed to set hardware breakpoint.");
-    if (addr != 0 and !waitBpType(addr, BP_HARDWARE, true, BP_VERIFY_TIMEOUT_MS))
+    if (addr == 0) return fmtErr(out, "Error: Could not resolve '{s}'.", .{addr_str});
+    if (bp_type.len != 1 or std.mem.indexOfScalar(u8, "xrw", bp_type[0]) == null or
+        !(size == 1 or size == 2 or size == 4 or (@sizeOf(usize) == 8 and size == 8)) or
+        (bp_type[0] == 'x' and size != 1))
+        return errResult(out, "Error: Invalid hardware breakpoint type or size.");
+    var bp: bridge.BRIDGEBP = undefined;
+    const hw_type: u8 = switch (bp_type[0]) {
+        'r' => 0,
+        'w' => 1,
+        else => 2,
+    };
+    if (!debuggerCommand("bphws 0x{X}, {s}, {d}", .{ addr, bp_type, size }) or !copyBpRecord(BP_HARDWARE, addr, &bp) or
+        bp.enabled == 0 or bp.typeEx != hw_type or bp.hwSize != std.math.log2_int(u8, @intCast(size)))
         return fmtErr(out, "Error: hardware breakpoint was not created at '{s}'.", .{addr_str});
+    if (at_system_breakpoint.load(.acquire)) check_startup_slots.store(true, .release);
     return result(out, "Hardware breakpoint set.");
 }
 
@@ -2193,24 +2232,20 @@ fn setMemoryBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
     var addr_buf: [32]u8 = undefined;
     const addr_str = getParamAddr(params, "address", &addr_buf) orelse
         return errResult(out, "Error: address is required.");
-    const bp_type = getParamStr(params, "type") orelse "";
+    const bp_type = getParamStr(params, "type") orelse "a";
     const singleshoot = getParamBool(params, "singleshoot") orelse false;
-
-    var cmd_buf: [256]u8 = undefined;
-    const cmd = if (bp_type.len > 0)
-        std.fmt.bufPrint(&cmd_buf, "bpm {s}, 0, {s}\x00", .{ addr_str, bp_type }) catch
-            return errResult(out, "Error: input too long.")
-    else
-        std.fmt.bufPrint(&cmd_buf, "bpm {s}\x00", .{addr_str}) catch
-            return errResult(out, "Error: input too long.");
-
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    if (ok and singleshoot) {
-        var ss_buf: [256]u8 = undefined;
-        const ss_cmd = std.fmt.bufPrint(&ss_buf, "SetBreakpointSingleshoot {s}\x00", .{addr_str}) catch "";
-        if (ss_cmd.len > 0) _ = bridge.cmdExec(@ptrCast(ss_cmd.ptr));
-    }
-    return fmtResult(out, "{s}", .{if (ok) "Memory breakpoint set." else "Failed to set memory breakpoint."});
+    const addr = resolveAddr(addr_str);
+    if (addr == 0) return fmtErr(out, "Error: Could not resolve '{s}'.", .{addr_str});
+    if (bp_type.len != 1 or std.mem.indexOfScalar(u8, "arwx", bp_type[0]) == null)
+        return errResult(out, "Error: Invalid memory breakpoint type.");
+    var size: usize = 0;
+    const base = bridge.DbgMemFindBaseAddr(addr, &size);
+    var bp: bridge.BRIDGEBP = undefined;
+    const mem_type = std.mem.indexOfScalar(u8, "arwx", bp_type[0]).?;
+    if (base == 0 or !debuggerCommand("bpm 0x{X}, {d}, {s}", .{ addr, @intFromBool(!singleshoot), bp_type }) or
+        !copyBpRecord(BP_MEMORY, base, &bp) or bp.enabled == 0 or bp.typeEx != mem_type or (bp.singleshoot != 0) != singleshoot)
+        return fmtErr(out, "Error: Failed to set the requested memory breakpoint at 0x{X}.", .{addr});
+    return fmtResult(out, "Memory breakpoint set at 0x{X}.", .{base});
 }
 
 // ── GetPatches ─────────────────────────────────────────────────────
@@ -2679,40 +2714,39 @@ fn getFunctions(params: ?std.json.Value, out: []u8) ToolResult {
 // ── RunToAddress ──────────────────────────────────────────────────
 fn runToAddress(params: ?std.json.Value, out: []u8) ToolResult {
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
+    if (bridge.isRunning()) return errResult(out, "Error: Pause the target before running to an address.");
     var addr_buf: [32]u8 = undefined;
     const addr_str = getParamAddr(params, "address", &addr_buf) orelse
         return errResult(out, "Error: address is required.");
-
-    var cmd_buf: [512]u8 = undefined;
-    const cmd1 = std.fmt.bufPrint(&cmd_buf, "bp {s}\x00", .{addr_str}) catch
-        return errResult(out, "Error: address too long.");
-    _ = bridge.cmdExec(@ptrCast(cmd1.ptr));
-    _ = bridge.cmdExec("run\x00");
-
-    var timeout: i64 = 30000;
-    if (getParamInt(params, "timeoutMs")) |t| {
-        timeout = @min(@max(t, 100), 120000);
-    }
-
-    const start_tick = @as(i64, @intCast(GetTickCount64()));
-    while (@as(i64, @intCast(GetTickCount64())) - start_tick < timeout) {
-        if (!bridge.isDebugging()) {
-            const cmd_del = std.fmt.bufPrint(&cmd_buf, "bc {s}\x00", .{addr_str}) catch break;
-            _ = bridge.cmdExec(@ptrCast(cmd_del.ptr));
-            return result(out, "Target exited.");
-        }
-        if (!bridge.isRunning()) {
-            const cip = bridge.valFromString("cip\x00");
-            const cmd_del = std.fmt.bufPrint(&cmd_buf, "bc {s}\x00", .{addr_str}) catch break;
-            _ = bridge.cmdExec(@ptrCast(cmd_del.ptr));
+    const addr = resolveAddr(addr_str);
+    if (addr == 0) return fmtErr(out, "Error: Could not resolve '{s}'.", .{addr_str});
+    if (bridge.valFromString("cip") == addr) return fmtResult(out, "Paused at 0x{X}.", .{addr});
+    if (bridge.DbgGetBpList == null) return errResult(out, "Error: Breakpoint list unavailable.");
+    const generation = instance.targetGeneration();
+    const before = instance.pauseCount();
+    var bp: bridge.BRIDGEBP = undefined;
+    const existing = copyBpRecord(BP_NORMAL, addr, &bp);
+    if (existing and bp.enabled == 0) return errResult(out, "Error: Enable the existing breakpoint at the destination first.");
+    const tag = "mcp-run-to-" ++ @import("../instances.zig").randomHex(8);
+    if (!existing and !debuggerCommand("bp 0x{X}, {s}, ss", .{ addr, tag }))
+        return errResult(out, "Error: Could not set the temporary breakpoint.");
+    const timeout: u64 = @intCast(std.math.clamp(getParamInt(params, "timeoutMs") orelse 30000, 100, 120000));
+    const started = bridge.cmdExecDirect("run");
+    const outcome = if (started) nextPause(generation, before, timeout) else RunOutcome.cancelled;
+    if (!existing and instance.targetGeneration() == generation and bridge.isDebugging() and copyBpRecord(BP_NORMAL, addr, &bp) and
+        std.mem.eql(u8, bridge.cstrSlice(&bp.name), tag) and !debuggerCommand("bc 0x{X}", .{addr}))
+        return fmtErr(out, "Error: Could not remove the temporary breakpoint at 0x{X}.", .{addr});
+    if (!started) return errResult(out, "Error: The debugger rejected run.");
+    switch (outcome) {
+        .paused => {
+            const cip = bridge.valFromString("cip");
+            if (cip != addr) return fmtErr(out, "Interrupted at 0x{X} before reaching 0x{X}.", .{ cip, addr });
             return fmtResult(out, "Paused at 0x{X}.", .{cip});
-        }
-        Sleep(50);
+        },
+        .exited => return errResult(out, "Target exited before reaching the address."),
+        .cancelled => return errResult(out, "Instance closed or target changed."),
+        .timeout => return fmtErr(out, "Timeout after {d}ms waiting for 0x{X}.", .{ timeout, addr }),
     }
-    const cmd_del = std.fmt.bufPrint(&cmd_buf, "bc {s}\x00", .{addr_str}) catch
-        return errResult(out, "Timeout. Breakpoint may still be set.");
-    _ = bridge.cmdExec(@ptrCast(cmd_del.ptr));
-    return fmtResult(out, "Timeout after {d}ms. Target still running.", .{timeout});
 }
 
 // ── TraceInto ─────────────────────────────────────────────────────
@@ -3121,41 +3155,33 @@ fn freeMemory(params: ?std.json.Value, out: []u8) ToolResult {
 
 // ── EnableBreakpoint ──────────────────────────────────────────────
 fn enableBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
-    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    var addr_buf: [32]u8 = undefined;
-    const addr = getParamAddr(params, "address", &addr_buf) orelse
-        return errResult(out, "Error: address is required.");
-    var cmd_buf: [128]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "bpe {s}\x00", .{addr}) catch
-        return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Breakpoint enabled." else "Error: Failed to enable breakpoint."});
+    return setSoftwareEnabled(params, out, true);
 }
 
 // ── DisableBreakpoint ─────────────────────────────────────────────
 fn disableBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
-    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    var addr_buf: [32]u8 = undefined;
-    const addr = getParamAddr(params, "address", &addr_buf) orelse
-        return errResult(out, "Error: address is required.");
-    var cmd_buf: [128]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "bpd {s}\x00", .{addr}) catch
-        return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Breakpoint disabled." else "Error: Failed to disable breakpoint."});
+    return setSoftwareEnabled(params, out, false);
 }
 
 // ── ToggleBreakpoint ──────────────────────────────────────────────
 fn toggleBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
+    return setSoftwareEnabled(params, out, null);
+}
+
+fn setSoftwareEnabled(params: ?std.json.Value, out: []u8, requested: ?bool) ToolResult {
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
     var addr_buf: [32]u8 = undefined;
-    const addr = getParamAddr(params, "address", &addr_buf) orelse
+    const expr = getParamAddr(params, "address", &addr_buf) orelse
         return errResult(out, "Error: address is required.");
-    var cmd_buf: [128]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "bp {s}, toggle\x00", .{addr}) catch
-        return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Breakpoint toggled." else "Error: Failed to toggle breakpoint."});
+    const addr = resolveAddr(expr);
+    var bp: bridge.BRIDGEBP = undefined;
+    if (addr == 0 or !copyBpRecord(BP_NORMAL, addr, &bp)) return errResult(out, "Error: No software breakpoint at the requested address.");
+    const enabled = requested orelse (bp.enabled == 0);
+    if (enabled != (bp.enabled != 0) and
+        (!debuggerCommand("{s} 0x{X}", .{ if (enabled) "bpe" else "bpd", addr }) or
+            !copyBpRecord(BP_NORMAL, addr, &bp) or (bp.enabled != 0) != enabled))
+        return fmtErr(out, "Error: Failed to update breakpoint at 0x{X}.", .{addr});
+    return result(out, if (enabled) "Breakpoint enabled." else "Breakpoint disabled.");
 }
 
 // ── DeleteAllBreakpoints ──────────────────────────────────────────
@@ -3799,11 +3825,26 @@ fn setBreakpointCommand(params: ?std.json.Value, out: []u8) ToolResult {
         return errResult(out, "Error: address is required.");
     const command = getParamStr(params, "command") orelse
         return errResult(out, "Error: command is required.");
-    var cmd_buf: [512]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "SetBreakpointCommand {s}, {s}\x00", .{ addr, command }) catch
-        return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Breakpoint command set." else "Failed to set breakpoint command."});
+    const va = resolveAddr(addr);
+    if (va == 0) return fmtErr(out, "Error: Could not resolve '{s}'.", .{addr});
+    if (command.len >= bridge.MAX_BREAKPOINT_SIZE or std.mem.indexOfAny(u8, command, "\x00\r\n") != null)
+        return errResult(out, "Error: Invalid breakpoint command text.");
+    // Match x64dbg's DbgCmdEscape inside quoted command arguments.
+    var escaped: [2 * bridge.MAX_BREAKPOINT_SIZE]u8 = undefined;
+    var len: usize = 0;
+    for (command) |c| {
+        if (c == '"' or c == '{') {
+            escaped[len] = '\\';
+            len += 1;
+        }
+        escaped[len] = c;
+        len += 1;
+    }
+    var bp: bridge.BRIDGEBP = undefined;
+    if (!debuggerCommand("SetBreakpointCommand 0x{X}, \"{s}\"", .{ va, escaped[0..len] }) or
+        !copyBpRecord(BP_NORMAL, va, &bp) or !std.mem.eql(u8, bridge.cstrSlice(&bp.commandText), command))
+        return errResult(out, "Error: Failed to set the breakpoint command.");
+    return result(out, "Breakpoint command set.");
 }
 
 // ── SetBreakpointFastResume ──────────────────────────────────────
@@ -3813,11 +3854,12 @@ fn setBreakpointFastResume(params: ?std.json.Value, out: []u8) ToolResult {
     const addr = getParamAddr(params, "address", &addr_buf) orelse
         return errResult(out, "Error: address is required.");
     const enable = getParamBool(params, "enable") orelse true;
-    var cmd_buf: [256]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "SetBreakpointFastResume {s}, {d}\x00", .{ addr, @as(u8, if (enable) 1 else 0) }) catch
-        return errResult(out, "Error: input too long.");
-    const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
-    return fmtResult(out, "{s}", .{if (ok) "Breakpoint fast resume set." else "Failed to set fast resume."});
+    const va = resolveAddr(addr);
+    var bp: bridge.BRIDGEBP = undefined;
+    if (va == 0 or !debuggerCommand("SetBreakpointFastResume 0x{X}, {d}", .{ va, @intFromBool(enable) }) or
+        !copyBpRecord(BP_NORMAL, va, &bp) or (bp.fastResume != 0) != enable)
+        return errResult(out, "Error: Failed to set fast resume.");
+    return result(out, "Breakpoint fast resume set.");
 }
 
 // ── SaveDatabase ─────────────────────────────────────────────────
