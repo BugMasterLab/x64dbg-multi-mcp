@@ -4,6 +4,7 @@ const std = @import("std");
 const bridge = @import("core/bridge.zig");
 const mcp = @import("core/mcp_server.zig");
 const config = @import("core/config.zig");
+const instance = @import("core/instance_server.zig");
 const icons = @import("resources/icons.zig");
 const tools_mod = @import("mcp/tools.zig");
 
@@ -26,8 +27,11 @@ var event_log: [EVENT_LOG_SIZE][EVENT_MSG_SIZE]u8 = undefined;
 var event_log_lens: [EVENT_LOG_SIZE]usize = [_]usize{0} ** EVENT_LOG_SIZE;
 var event_log_head: usize = 0;
 var event_log_count: usize = 0;
+pub var event_log_lock: std.Thread.Mutex = .{};
 
 pub fn pushEvent(msg: []const u8) void {
+    event_log_lock.lock();
+    defer event_log_lock.unlock();
     const len = @min(msg.len, EVENT_MSG_SIZE);
     @memcpy(event_log[event_log_head][0..len], msg[0..len]);
     event_log_lens[event_log_head] = len;
@@ -47,28 +51,10 @@ pub fn getEvent(index: usize) []const u8 {
 }
 
 pub fn clearEvents() void {
+    event_log_lock.lock();
+    defer event_log_lock.unlock();
     event_log_count = 0;
     event_log_head = 0;
-}
-
-// ── Current debuggee path ───────────────────────────────────────────
-//
-// x64dbg supplies the full executable path in CB_INITDEBUG.  Keep a
-// private copy so RestartDebug can issue the same "init <path>"
-// operation as x64dbg's normal restart behaviour.
-const DEBUGGEE_PATH_SIZE = 1024;
-var current_debuggee_path: [DEBUGGEE_PATH_SIZE]u8 = undefined;
-var current_debuggee_path_len: usize = 0;
-
-pub fn setCurrentDebuggeePath(path: []const u8) void {
-    const len = @min(path.len, DEBUGGEE_PATH_SIZE - 1);
-    @memcpy(current_debuggee_path[0..len], path[0..len]);
-    current_debuggee_path[len] = 0;
-    current_debuggee_path_len = len;
-}
-
-pub fn getCurrentDebuggeePath() []const u8 {
-    return current_debuggee_path[0..current_debuggee_path_len];
 }
 
 const HWND = ?*anyopaque;
@@ -100,22 +86,26 @@ export fn pluginit(initStruct: *bridge.PLUG_INITSTRUCT) callconv(.c) c_int {
 }
 
 export fn plugsetup(setupStruct: *bridge.PLUG_SETUPSTRUCT) callconv(.c) void {
+    registerCallbacks();
+    instance.start() catch |err| {
+        var msg: [192]u8 = undefined;
+        const s = std.fmt.bufPrintZ(&msg, "[x64dbg-MCP Server] Instance setup failed: {s}", .{@errorName(err)}) catch return;
+        bridge.logPuts(s);
+    };
+    if (bridge.isHeadless()) return;
+
     main_menu = setupStruct.hMenu;
     host_hwnd = setupStruct.hwndDlg;
-
+    const cfg = config.load();
+    if (cfg.auto_start) {
+        mcp.setConfig(cfg.ipSlice(), cfg.port, cfg.tokenSlice());
+        mcp.start();
+    }
     setMenuIcon(main_menu, icons.mcp_icon);
+    rebuildMenu();
+}
 
-    _ = bridge._plugin_menuaddentry(main_menu, MENU_TOGGLE, "&Stop MCP Server\x00");
-    setEntryIcon(MENU_TOGGLE, icons.stop_icon);
-    _ = bridge._plugin_menuaddseparator(main_menu);
-    _ = bridge._plugin_menuaddentry(main_menu, MENU_CONFIG, "&Configure MCP Server...\x00");
-    setEntryIcon(MENU_CONFIG, icons.settings_icon);
-    _ = bridge._plugin_menuaddseparator(main_menu);
-    _ = bridge._plugin_menuaddentry(main_menu, MENU_ABOUT, "&About...\x00");
-    setEntryIcon(MENU_ABOUT, icons.info_icon);
-
-    bridge.logPuts("[x64dbg-MCP Server] Menu setup complete.\x00");
-
+fn registerCallbacks() void {
     const CB = bridge.CBTYPE;
     const cbs = .{
         .{ CB.CB_INITDEBUG, cbInitDebug, "CB_INITDEBUG" },
@@ -152,21 +142,11 @@ export fn plugsetup(setupStruct: *bridge.PLUG_SETUPSTRUCT) callconv(.c) void {
     }
     logToolCount(tools_mod.tools.len);
 
-    // Load saved config or use defaults
-    const cfg = config.load();
-    mcp.setConfig(cfg.ip[0..cfg.ip_len], cfg.port, cfg.tokenSlice());
-
-    // Log plugin handle
     logPluginHandle();
-
-    if (cfg.auto_start) {
-        mcp.start();
-    } else {
-        bridge.logPuts("[x64dbg-MCP Server] Auto-start disabled. Use menu to start.\x00");
-    }
 }
 
 export fn plugstop() callconv(.c) c_int {
+    instance.stop();
     mcp.stop();
     _ = bridge._plugin_unregistercommand(plugin_handle, "StartMCPServer\x00");
     _ = bridge._plugin_unregistercommand(plugin_handle, "StopMCPServer\x00");
@@ -187,7 +167,7 @@ fn toggleServer() void {
     if (mcp.server_running) {
         mcp.stop();
     } else {
-        mcp.start();
+        _ = startStandalone();
     }
     rebuildMenu();
 }
@@ -196,14 +176,14 @@ fn rebuildMenu() void {
     _ = bridge._plugin_menuclear(main_menu);
 
     if (mcp.server_running) {
-        _ = bridge._plugin_menuaddentry(main_menu, MENU_TOGGLE, "&Stop MCP Server\x00");
+        _ = bridge._plugin_menuaddentry(main_menu, MENU_TOGGLE, "&Stop standalone HTTP server\x00");
         setEntryIcon(MENU_TOGGLE, icons.stop_icon);
     } else {
-        _ = bridge._plugin_menuaddentry(main_menu, MENU_TOGGLE, "&Start MCP Server\x00");
+        _ = bridge._plugin_menuaddentry(main_menu, MENU_TOGGLE, "&Start standalone HTTP server\x00");
         setEntryIcon(MENU_TOGGLE, icons.play_icon);
     }
     _ = bridge._plugin_menuaddseparator(main_menu);
-    _ = bridge._plugin_menuaddentry(main_menu, MENU_CONFIG, "&Configure MCP Server...\x00");
+    _ = bridge._plugin_menuaddentry(main_menu, MENU_CONFIG, "&Configure standalone HTTP...\x00");
     setEntryIcon(MENU_CONFIG, icons.settings_icon);
     _ = bridge._plugin_menuaddseparator(main_menu);
     _ = bridge._plugin_menuaddentry(main_menu, MENU_ABOUT, "&About...\x00");
@@ -348,6 +328,13 @@ fn showAbout() void {
 // ── Commands ────────────────────────────────────────────────────────
 
 fn cmdStartServer(_: c_int, _: [*]const [*:0]const u8) callconv(.c) c_int {
+    return startStandalone();
+}
+
+fn startStandalone() c_int {
+    if (bridge.isHeadless()) return 0;
+    const cfg = config.load();
+    mcp.setConfig(cfg.ipSlice(), cfg.port, cfg.tokenSlice());
     mcp.start();
     return 1;
 }
@@ -367,13 +354,14 @@ fn logAndPush(msg: []const u8) void {
 fn cbInitDebug(_: bridge.CBTYPE, info: *anyopaque) callconv(.c) void {
     const cb: *bridge.PLUG_CB_INITDEBUG = @ptrCast(@alignCast(info));
     const path = std.mem.span(cb.szFileName);
-    setCurrentDebuggeePath(path);
+    instance.changeTarget(path);
 
     logAndPush("[x64dbg-MCP Server] Debug session started.\x00");
     mcp.notifyEvent("info", "Debug session started. Binary loaded.");
 }
 
 fn cbStopDebug(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
+    instance.changeTarget("");
     logAndPush("[x64dbg-MCP Server] Debug session stopped.\x00");
     mcp.notifyEvent("info", "Debug session stopped. No target.");
 }
@@ -396,7 +384,7 @@ fn cbExitThread(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
 
 fn cbSystemBreakpoint(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
     logAndPush("[x64dbg-MCP Server] System breakpoint.\x00");
-    mcp.notifyEvent("info", "System breakpoint hit. Target is now PAUSED at entry point.");
+    mcp.notifyEvent("info", "System breakpoint hit.");
 }
 
 fn cbLoadDll(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
@@ -453,6 +441,7 @@ fn cbBreakpoint(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
 }
 
 fn cbPauseDebug(_: bridge.CBTYPE, _: *anyopaque) callconv(.c) void {
+    instance.observePause();
     logAndPush("[x64dbg-MCP Server] Debugger paused.\x00");
     mcp.notifyEvent("info", "Debugger paused. Target is now PAUSED. Call GetDebugState to inspect.");
 }

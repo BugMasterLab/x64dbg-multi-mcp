@@ -205,7 +205,7 @@ pub const Config = struct {
     ip: [64]u8 = undefined,
     ip_len: usize = 0,
     port: u16 = 0,
-    auto_start: bool = true,
+    auto_start: bool = false,
     auth_token: [64]u8 = undefined,
     auth_token_len: usize = 0,
 

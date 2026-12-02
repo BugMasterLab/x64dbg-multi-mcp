@@ -88,12 +88,18 @@ var pending_events: [MAX_PENDING_EVENTS][MAX_EVENT_LEN]u8 = undefined;
 var pending_event_lens: [MAX_PENDING_EVENTS]usize = .{0} ** MAX_PENDING_EVENTS;
 var pending_head: usize = 0;
 var pending_count: usize = 0;
+var pending_lock: std.Thread.Mutex = .{};
 
-pub fn pendingHasEvents() bool {
-    return pending_count > 0;
+pub fn clearPending() void {
+    pending_lock.lock();
+    defer pending_lock.unlock();
+    pending_head = 0;
+    pending_count = 0;
 }
 
 pub fn pendingDrainToBuffer(out: []u8) usize {
+    pending_lock.lock();
+    defer pending_lock.unlock();
     var pos: usize = 0;
     while (pending_count > 0) {
         const slot = pending_head;
@@ -113,6 +119,8 @@ pub fn pendingDrainToBuffer(out: []u8) usize {
 }
 
 fn pendingPush(msg: []const u8) void {
+    pending_lock.lock();
+    defer pending_lock.unlock();
     const slot = (pending_head + pending_count) % MAX_PENDING_EVENTS;
     const copy_len = @min(msg.len, MAX_EVENT_LEN);
     @memcpy(pending_events[slot][0..copy_len], msg[0..copy_len]);
@@ -125,6 +133,8 @@ fn pendingPush(msg: []const u8) void {
 }
 
 fn pendingDrain(w: *JsonWriter) void {
+    pending_lock.lock();
+    defer pending_lock.unlock();
     while (pending_count > 0) {
         const slot = pending_head;
         const event_text = pending_events[slot][0..pending_event_lens[slot]];
@@ -187,12 +197,11 @@ fn sseSendEvent(sock: SOCKET, event: []const u8, data: []const u8) void {
 }
 
 pub fn notifyEvent(level: []const u8, msg: []const u8) void {
-    if (!server_running) return;
-
     // Queue for HTTP clients — plain text with level prefix
     var pend_buf: [MAX_EVENT_LEN]u8 = undefined;
     const pend_msg = std.fmt.bufPrint(&pend_buf, "[event:{s}] {s}", .{ level, msg }) catch msg;
     pendingPush(pend_msg);
+    if (!server_running) return;
 
     // Push to SSE clients as JSON-RPC notification. Build it through JsonWriter
     // so quotes, backslashes and control bytes in msg are escaped. The previous
@@ -813,9 +822,8 @@ fn buildStateSnippet(buf: *[256]u8) []const u8 {
     const has_mod = bridge.getModuleAt(cip, &mod_buf);
     const mod_name = if (has_mod) bridge.cstrSlice(&mod_buf) else "unknown";
 
-    var dis_buf: [256]u8 = undefined;
-    const has_dis = if (bridge.GuiGetDisassembly) |f| f(cip, &dis_buf) != 0 else false;
-    const dis_text = if (has_dis) bridge.cstrSlice(&dis_buf) else "";
+    var info: bridge.BASIC_INSTRUCTION_INFO = undefined;
+    const dis_text = if (bridge.instructionAt(cip, &info)) bridge.cstrSlice(&info.instruction) else "";
 
     return std.fmt.bufPrint(buf, "[state] PAUSED at 0x{X} ({s}) | {s}", .{ cip, mod_name, dis_text }) catch buf[0..0];
 }

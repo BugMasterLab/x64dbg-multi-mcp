@@ -106,7 +106,7 @@ pub const BPXTYPE = enum(u32) {
 };
 
 pub const BRIDGEBP = extern struct {
-    @"type": BPXTYPE,
+    type: BPXTYPE,
     addr: usize,
     enabled: u8,
     singleshoot: u8,
@@ -165,16 +165,14 @@ pub const DISASM_MEMORY_INFO = extern struct {
 };
 
 pub const BASIC_INSTRUCTION_INFO = extern struct {
-    @"type": u32,
+    type: u32,
     value: VALUE_INFO,
     memory: DISASM_MEMORY_INFO,
-    size: u32,
-    instruction: [MAX_MNEMONIC_SIZE * 4]u8,
     addr: duint,
     branch: bool,
     call: bool,
-    argcount: c_int,
-    argvalue: [4]duint,
+    size: c_int,
+    instruction: [MAX_MNEMONIC_SIZE * 4]u8,
 };
 
 // ── Memory map structs ─────────────────────────────────────────────
@@ -202,6 +200,25 @@ pub const BPMAP = extern struct {
     count: c_int,
     bp: [*]BRIDGEBP,
 };
+
+pub const PatchInfo = extern struct {
+    module: [MAX_MODULE_SIZE]u8,
+    addr: duint,
+    oldbyte: u8,
+    newbyte: u8,
+};
+
+// The append-only DBGFUNCTIONS table in _dbgfunctions.h starts with eleven
+// function pointers, from AssembleAtEx through PatchRestoreRange.
+const PatchFunctions = extern struct {
+    preceding: [11]*const anyopaque,
+    patchEnum: *const fn (?[*]PatchInfo, ?*usize) callconv(.c) bool,
+    patchRestore: *const fn (duint) callconv(.c) bool,
+};
+const DbgFunctionsFn = *const fn () callconv(.c) *const PatchFunctions;
+pub var DbgFunctions: ?DbgFunctionsFn = null;
+const GuiUpdatePatchesFn = *const fn () callconv(.c) void;
+pub var GuiUpdatePatches: ?GuiUpdatePatchesFn = null;
 
 // ── Thread structs ─────────────────────────────────────────────────
 pub const FILETIME = extern struct {
@@ -268,17 +285,17 @@ var bridge_module: ?HMODULE = null;
 var dbg_module: ?HMODULE = null;
 
 // Bridge functions
-pub var DbgCmdExec: *const fn ([*:0]const u8) callconv(.c) BOOL = undefined;
-pub var DbgCmdExecDirect: *const fn ([*:0]const u8) callconv(.c) BOOL = undefined;
-pub var DbgIsDebugging: *const fn () callconv(.c) BOOL = undefined;
-pub var DbgIsRunning: *const fn () callconv(.c) BOOL = undefined;
-pub var DbgIsRunLocked: *const fn () callconv(.c) BOOL = undefined;
+pub var DbgCmdExec: *const fn ([*:0]const u8) callconv(.c) bool = undefined;
+pub var DbgCmdExecDirect: *const fn ([*:0]const u8) callconv(.c) bool = undefined;
+pub var DbgIsDebugging: *const fn () callconv(.c) bool = undefined;
+pub var DbgIsRunning: *const fn () callconv(.c) bool = undefined;
+pub var DbgIsRunLocked: *const fn () callconv(.c) bool = undefined;
 pub var DbgValFromString: *const fn ([*:0]const u8) callconv(.c) duint = undefined;
-pub var DbgMemRead: *const fn (va: duint, dest: [*]u8, size: duint) callconv(.c) BOOL = undefined;
-pub var DbgMemWrite: *const fn (va: duint, src: [*]const u8, size: duint) callconv(.c) BOOL = undefined;
-pub var DbgGetLabelAt: *const fn (addr: duint, segment: c_int, text: [*]u8) callconv(.c) BOOL = undefined;
-pub var DbgGetCommentAt: *const fn (addr: duint, text: [*]u8) callconv(.c) BOOL = undefined;
-pub var DbgGetModuleAt: *const fn (addr: duint, text: [*]u8) callconv(.c) BOOL = undefined;
+pub var DbgMemRead: *const fn (va: duint, dest: [*]u8, size: duint) callconv(.c) bool = undefined;
+pub var DbgMemWrite: *const fn (va: duint, src: [*]const u8, size: duint) callconv(.c) bool = undefined;
+pub var DbgGetLabelAt: *const fn (addr: duint, segment: c_int, text: [*]u8) callconv(.c) bool = undefined;
+pub var DbgGetCommentAt: *const fn (addr: duint, text: [*]u8) callconv(.c) bool = undefined;
+pub var DbgGetModuleAt: *const fn (addr: duint, text: [*]u8) callconv(.c) bool = undefined;
 pub var DbgModBaseFromName: *const fn ([*:0]const u8) callconv(.c) duint = undefined;
 pub var DbgMemFindBaseAddr: *const fn (addr: duint, size: *duint) callconv(.c) duint = undefined;
 pub var DbgSetCommentAt: *const fn (addr: duint, text: [*:0]const u8) callconv(.c) BOOL = undefined;
@@ -300,12 +317,17 @@ const EntrySetIconFn = *const fn (pluginHandle: c_int, hEntry: c_int, icon: *con
 pub var _plugin_menuentryseticon: ?EntrySetIconFn = null;
 
 // Extended bridge functions (optional)
-const DbgDisasmFastAtFn = *const fn (addr: duint, info: *BASIC_INSTRUCTION_INFO) callconv(.c) BOOL;
+const DbgDisasmFastAtFn = *const fn (addr: duint, info: *BASIC_INSTRUCTION_INFO) callconv(.c) void;
 pub var DbgDisasmFastAt: ?DbgDisasmFastAtFn = null;
-const DbgGetBpListFn = *const fn (bptype: c_int, list: *BPMAP) callconv(.c) BOOL;
+const IsHeadlessFn = *const fn () callconv(.c) bool;
+var BridgeIsHeadless: ?IsHeadlessFn = null;
+pub fn isHeadless() bool {
+    return if (BridgeIsHeadless) |check| check() else false;
+}
+pub var DbgGetProcessId: *const fn () callconv(.c) u32 = undefined;
+pub var DbgGetThreadHandle: *const fn () callconv(.c) ?win.HANDLE = undefined;
+const DbgGetBpListFn = *const fn (bptype: c_int, list: *BPMAP) callconv(.c) c_int;
 pub var DbgGetBpList: ?DbgGetBpListFn = null;
-const DbgGetBpxTypeAtFn = *const fn (addr: usize) callconv(.c) BPXTYPE;
-pub var DbgGetBpxTypeAt: ?DbgGetBpxTypeAtFn = null;
 const DbgMemMapFn = *const fn (memmap: *MEMMAP) callconv(.c) BOOL;
 pub var DbgMemMap: ?DbgMemMapFn = null;
 const DbgGetThreadListFn = *const fn (list: *THREADLIST) callconv(.c) void;
@@ -317,9 +339,12 @@ pub var BridgeFree: ?BridgeFreeFn = null;
 const DbgFunctionGetFn = *const fn (addr: duint, start: *duint, end: *duint) callconv(.c) BOOL;
 pub var DbgFunctionGet: ?DbgFunctionGetFn = null;
 
-// GUI functions (from x64bridge.dll)
-const GuiGetDisassemblyFn = *const fn (addr: duint, text: [*]u8) callconv(.c) BOOL;
-pub var GuiGetDisassembly: ?GuiGetDisassemblyFn = null;
+pub fn instructionAt(addr: duint, info: *BASIC_INSTRUCTION_INFO) bool {
+    const decode = DbgDisasmFastAt orelse return false;
+    info.* = std.mem.zeroes(BASIC_INSTRUCTION_INFO);
+    decode(addr, info);
+    return info.size > 0 and info.size <= 15 and info.instruction[0] != 0;
+}
 
 fn resolve(comptime T: type, module: HMODULE, name: [*:0]const u8) T {
     const raw = GetProcAddress(module, name);
@@ -377,11 +402,14 @@ pub fn init() !void {
     // Extended bridge functions (optional)
     DbgDisasmFastAt = resolveOptional(DbgDisasmFastAtFn, m, "DbgDisasmFastAt");
     DbgGetBpList = resolveOptional(DbgGetBpListFn, m, "DbgGetBpList");
-    DbgGetBpxTypeAt = resolveOptional(DbgGetBpxTypeAtFn, m, "DbgGetBpxTypeAt");
     DbgMemMap = resolveOptional(DbgMemMapFn, m, "DbgMemMap");
     DbgGetThreadList = resolveOptional(DbgGetThreadListFn, m, "DbgGetThreadList");
     BridgeFree = resolveOptional(BridgeFreeFn, m, "BridgeFree");
-    GuiGetDisassembly = resolveOptional(GuiGetDisassemblyFn, m, "GuiGetDisassembly");
+    BridgeIsHeadless = resolveOptional(IsHeadlessFn, m, "BridgeIsHeadless");
+    DbgGetProcessId = resolve(@TypeOf(DbgGetProcessId), m, "DbgGetProcessId");
+    DbgGetThreadHandle = resolve(@TypeOf(DbgGetThreadHandle), m, "DbgGetThreadHandle");
+    DbgFunctions = resolveOptional(DbgFunctionsFn, m, "DbgFunctions");
+    GuiUpdatePatches = resolveOptional(GuiUpdatePatchesFn, m, "GuiUpdatePatches");
     DbgFunctionGet = resolveOptional(DbgFunctionGetFn, m, "DbgFunctionGet");
 
     // Plugin functions (from x64dbg.dll / x32dbg.dll)
@@ -404,19 +432,16 @@ pub fn logPuts(msg: [*:0]const u8) void {
     _plugin_logputs(msg);
 }
 
-// x64dbg bridge functions return C++ bool (1 byte in AL).
-// Our fn pointers declare BOOL (i32 / full EAX). On x86 the upper
-// 3 bytes of EAX can be garbage, so mask to the low byte.
 pub fn isDebugging() bool {
-    return (@as(u32, @bitCast(DbgIsDebugging())) & 0xFF) != 0;
+    return DbgIsDebugging();
 }
 
 pub fn isRunning() bool {
-    return (@as(u32, @bitCast(DbgIsRunning())) & 0xFF) != 0;
+    return DbgIsRunning();
 }
 
 pub fn isRunLocked() bool {
-    return (@as(u32, @bitCast(DbgIsRunLocked())) & 0xFF) != 0;
+    return DbgIsRunLocked();
 }
 
 pub fn valFromString(expr: [*:0]const u8) duint {
@@ -424,31 +449,31 @@ pub fn valFromString(expr: [*:0]const u8) duint {
 }
 
 pub fn cmdExec(cmd: [*:0]const u8) bool {
-    return DbgCmdExec(cmd) != 0;
+    return DbgCmdExec(cmd);
 }
 
 pub fn cmdExecDirect(cmd: [*:0]const u8) bool {
-    return DbgCmdExecDirect(cmd) != 0;
+    return DbgCmdExecDirect(cmd);
 }
 
 pub fn memRead(addr: duint, buf: []u8) bool {
-    return DbgMemRead(addr, buf.ptr, buf.len) != 0;
+    return DbgMemRead(addr, buf.ptr, buf.len);
 }
 
 pub fn memWrite(addr: duint, data: []const u8) bool {
-    return DbgMemWrite(addr, data.ptr, data.len) != 0;
+    return DbgMemWrite(addr, data.ptr, data.len);
 }
 
 pub fn getLabelAt(addr: duint, buf: *[MAX_LABEL_SIZE]u8) bool {
-    return DbgGetLabelAt(addr, 0, buf) != 0;
+    return DbgGetLabelAt(addr, 0, buf);
 }
 
 pub fn getCommentAt(addr: duint, buf: *[MAX_COMMENT_SIZE]u8) bool {
-    return DbgGetCommentAt(addr, buf) != 0;
+    return DbgGetCommentAt(addr, buf);
 }
 
 pub fn getModuleAt(addr: duint, buf: *[MAX_MODULE_SIZE]u8) bool {
-    return DbgGetModuleAt(addr, buf) != 0;
+    return DbgGetModuleAt(addr, buf);
 }
 
 pub fn cstrSlice(buf: []const u8) []const u8 {

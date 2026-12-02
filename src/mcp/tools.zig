@@ -7,7 +7,7 @@ const bridge = @import("../core/bridge.zig");
 const json = @import("json.zig");
 const JsonWriter = json.JsonWriter;
 const main = @import("../main.zig");
-const mcp = @import("../core/mcp_server.zig");
+const instance = @import("../core/instance_server.zig");
 
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
@@ -146,7 +146,7 @@ pub const tools = [_]ToolDef{
     },
     .{
         .name = "run",
-        .description = "Resumes execution and waits for the target to pause (breakpoint, exception, or exit). Blocks until a pause event occurs or timeout. Use timeoutMs to control how long to wait (default 120s). Always returns the reason for the pause and current state.",
+        .description = "Resumes execution and waits for a new pause or target exit. timeoutMs defaults to 300000.",
         .debug_only = true,
         .read_only = false,
         .handler = runTarget,
@@ -912,6 +912,12 @@ fn fmtErr(out: []u8, comptime fmt: []const u8, args: anytype) ToolResult {
     return .{ .text = s, .is_error = true };
 }
 
+fn debuggerCommand(comptime fmt: []const u8, args: anytype) bool {
+    var buf: [1024]u8 = undefined;
+    const cmd = std.fmt.bufPrintZ(&buf, fmt, args) catch return false;
+    return bridge.cmdExecDirect(cmd);
+}
+
 // ── PE / memory helpers ────────────────────────────────────────────
 fn readU16LE(buf: []const u8) u16 {
     return @as(u16, buf[0]) | (@as(u16, buf[1]) << 8);
@@ -960,11 +966,13 @@ fn resolveModBase(module: []const u8) usize {
     var mod_buf: [256]u8 = undefined;
     const mod_z = std.fmt.bufPrint(&mod_buf, "{s}\x00", .{module}) catch return 0;
     _ = mod_z;
-    return bridge.DbgModBaseFromName(@ptrCast(mod_buf[0..module.len + 1].ptr));
+    return bridge.DbgModBaseFromName(@ptrCast(mod_buf[0 .. module.len + 1].ptr));
 }
 
 // ── GetEventLog ────────────────────────────────────────────────────
 fn getEventLog(params: ?std.json.Value, out: []u8) ToolResult {
+    main.event_log_lock.lock();
+    defer main.event_log_lock.unlock();
     const total = main.getEventCount();
     if (total == 0) return result(out, "No events recorded.");
 
@@ -1000,14 +1008,13 @@ fn clearEventLog(_: ?std.json.Value, out: []u8) ToolResult {
 fn getDebugState(_: ?std.json.Value, out: []u8) ToolResult {
     const debugging = bridge.isDebugging();
     const running = bridge.isRunning();
-    const locked = bridge.isRunLocked();
 
     if (!debugging) {
-        return fmtResult(out, "isDebugging: false\nstatus: NO_TARGET\nhint: Use LoadBinary to open an executable first.", .{});
+        return result(out, "isDebugging: false\nstatus: NO_TARGET");
     }
 
-    const pid = bridge.valFromString("$pid");
-    const status: []const u8 = if (running) "RUNNING" else if (locked) "LOCKED" else "PAUSED";
+    const pid = bridge.DbgGetProcessId();
+    const status: []const u8 = if (running) "RUNNING" else "PAUSED";
 
     if (running) {
         return fmtResult(out, "isDebugging: true\nisRunning: true\npid: {d}\nstatus: {s}", .{ pid, status });
@@ -1048,28 +1055,31 @@ fn loadBinary(params: ?std.json.Value, out: []u8) ToolResult {
     const path = getParamStr(params, "filePath") orelse
         return errResult(out, "Error: filePath is required.");
 
-    var cmd_buf: [512]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "init \"{s}\"\x00", .{path}) catch
-        return errResult(out, "Error: path too long.");
-    _ = bridge.cmdExec(@ptrCast(cmd.ptr));
-    Sleep(500);
-
-    if (bridge.isDebugging()) {
-        const cip = bridge.valFromString("cip");
-        return fmtResult(out, "SUCCESS: Binary loaded. Paused at 0x{X}. Use 'run' to continue.", .{cip});
+    if (path.len == 0 or std.mem.indexOfAny(u8, path, "\"\x00\r\n") != null) return errResult(out, "Error: Invalid executable path.");
+    const before = instance.pauseCount();
+    var buf: [1024]u8 = undefined;
+    const cmd = std.fmt.bufPrintZ(&buf, "init \"{s}\"", .{path}) catch return errResult(out, "Error: Path too long.");
+    // Native GUI init may wait for user input. Keep the request bounded even
+    // when Windows requires elevation to open a particular executable.
+    if (!bridge.cmdExec(cmd)) return errResult(out, "Error: Could not queue the executable.");
+    const start = GetTickCount64();
+    while (GetTickCount64() - start < 500) {
+        if (instance.pauseCount() != before and bridge.isDebugging() and !bridge.isRunning())
+            return fmtResult(out, "Binary loaded. Paused at 0x{X}.", .{bridge.valFromString("cip")});
+        Sleep(10);
     }
-    return result(out, "Binary init command sent. The debuggee may still be loading.");
+    return result(out, "Load requested. Use GetDebugState to inspect its state.");
 }
 
 // ── ExecuteDebuggerCommand ──────────────────────────────────────────
 const mcp_tool_names = [_][]const u8{
-    "WaitForEvent",     "WaitForPause",      "GetDebugState",     "LoadBinary",
-    "StepInto",         "StepOver",          "StepOut",           "SetBreakpoint",
-    "DeleteBreakpoint", "GetAllRegisters",   "Disassemble",       "ReadMemory",
-    "GetCallStack",     "ListModules",       "ListBreakpoints",   "GetMemoryMap",
-    "SetRegister",      "GetThreads",        "GetImports",        "GetExports",
-    "FindPattern",      "GetStrings",        "SearchSymbols",     "EvalExpression",
-    "AttachProcess",    "PauseDebug",        "StopDebug",         "RestartDebug",
+    "WaitForEvent",     "WaitForPause",    "GetDebugState",   "LoadBinary",
+    "StepInto",         "StepOver",        "StepOut",         "SetBreakpoint",
+    "DeleteBreakpoint", "GetAllRegisters", "Disassemble",     "ReadMemory",
+    "GetCallStack",     "ListModules",     "ListBreakpoints", "GetMemoryMap",
+    "SetRegister",      "GetThreads",      "GetImports",      "GetExports",
+    "FindPattern",      "GetStrings",      "SearchSymbols",   "EvalExpression",
+    "AttachProcess",    "PauseDebug",      "StopDebug",       "RestartDebug",
 };
 
 fn isMcpToolName(cmd: []const u8) bool {
@@ -1143,19 +1153,11 @@ fn waitForEvent(params: ?std.json.Value, out: []u8) ToolResult {
         timeout_ms = @min(@max(t, 100), 120000);
     }
 
-    // If events already queued, return immediately
-    if (mcp.pendingHasEvents()) {
-        const n = mcp.pendingDrainToBuffer(out);
-        return .{ .text = out[0..n] };
-    }
-
-    // Long-poll: wait for an event or timeout
     const start = @as(i64, @intCast(GetTickCount64()));
     while (@as(i64, @intCast(GetTickCount64())) - start < timeout_ms) {
-        if (mcp.pendingHasEvents()) {
-            const n = mcp.pendingDrainToBuffer(out);
-            return .{ .text = out[0..n] };
-        }
+        if (instance.cancelled()) return errResult(out, "Instance closed or target changed.");
+        const n = instance.drainPending(out);
+        if (n != 0) return .{ .text = out[0..n] };
         Sleep(100);
     }
 
@@ -1310,6 +1312,7 @@ fn waitForPause(params: ?std.json.Value, out: []u8) ToolResult {
 
     const start = @as(i64, @intCast(GetTickCount64()));
     while (@as(i64, @intCast(GetTickCount64())) - start < timeout_ms) {
+        if (instance.cancelled()) return errResult(out, "Instance closed or target changed.");
         if (!bridge.isDebugging())
             return result(out, "TARGET_EXITED. The debug session has ended.");
 
@@ -1329,39 +1332,36 @@ fn waitForPause(params: ?std.json.Value, out: []u8) ToolResult {
 // ── run (F9) ────────────────────────────────────────────────────────
 fn runTarget(params: ?std.json.Value, out: []u8) ToolResult {
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    _ = bridge.cmdExec("run");
-    Sleep(250);
-
-    if (!bridge.isRunning()) {
-        var pos: usize = 0;
-        const hdr = std.fmt.bufPrint(out[pos..], "PAUSED immediately (hit breakpoint or system event).", .{}) catch return errResult(out, "Error");
-        pos += hdr.len;
-        appendStepContext(out, &pos);
-        return .{ .text = out[0..pos] };
-    }
-
-    // Block until target pauses, exits, or timeout (default 5 min)
-    var timeout_ms: i64 = 300000;
-    if (getParamInt(params, "timeoutMs")) |t| {
-        timeout_ms = @min(@max(t, 1000), 600000);
-    }
-
-    const start = @as(i64, @intCast(GetTickCount64()));
-    while (@as(i64, @intCast(GetTickCount64())) - start < timeout_ms) {
-        if (!bridge.isDebugging())
-            return result(out, "TARGET_EXITED. The debug session ended while running.");
-
-        if (!bridge.isRunning()) {
-            const elapsed = @as(i64, @intCast(GetTickCount64())) - start;
-            var pos: usize = 0;
-            const hdr = std.fmt.bufPrint(out[pos..], "PAUSED after {d}ms — breakpoint hit or exception.", .{elapsed}) catch return errResult(out, "Error");
-            pos += hdr.len;
+    const generation = instance.targetGeneration();
+    const before = instance.pauseCount();
+    if (!bridge.isRunning() and !bridge.cmdExecDirect("run")) return errResult(out, "Error: The debugger rejected run.");
+    const timeout: u64 = @intCast(std.math.clamp(getParamInt(params, "timeoutMs") orelse 300000, 100, 600000));
+    switch (nextPause(generation, before, timeout)) {
+        .paused => {
+            var pos = result(out, "PAUSED.").text.len;
             appendStepContext(out, &pos);
             return .{ .text = out[0..pos] };
-        }
-        Sleep(100);
+        },
+        .exited => return result(out, "TARGET_EXITED. The debug session ended."),
+        .cancelled => return errResult(out, "Instance closed or target changed."),
+        .timeout => return fmtResult(out, "TIMEOUT after {d}ms waiting for the next pause.", .{timeout}),
     }
-    return result(out, "TIMEOUT after 5 minutes — target still running. Call run again to keep monitoring — do NOT go idle or ask the user.");
+}
+
+const RunOutcome = enum { paused, exited, cancelled, timeout };
+
+fn nextPause(generation: u64, before: u64, timeout: u64) RunOutcome {
+    const start = GetTickCount64();
+    while (true) {
+        if (instance.ended(generation)) return .exited;
+        if (instance.cancelled() or instance.targetGeneration() != generation)
+            return if (instance.ended(generation)) .exited else .cancelled;
+        // The SDK can clear the process handle before CB_STOPDEBUG invalidates
+        // the public instance ID. Publish exit only after that transition.
+        if (bridge.isDebugging() and instance.pauseCount() != before and !bridge.isRunning()) return .paused;
+        if (GetTickCount64() - start >= timeout) return .timeout;
+        Sleep(10);
+    }
 }
 
 // ── Step context helper ─────────────────────────────────────────────
@@ -1388,55 +1388,43 @@ fn appendStepContext(out: []u8, pos: *usize) void {
         pos.* += lbl_line.len;
     }
 
-    const gui_fn = bridge.GuiGetDisassembly orelse return;
-    var text_buf: [256]u8 = std.mem.zeroes([256]u8);
-    if (gui_fn(cip, &text_buf) != 0) {
-        const instr = bridge.cstrSlice(&text_buf);
-        if (instr.len > 0) {
-            const dis_line = std.fmt.bufPrint(out[pos.*..], "\nInstruction: {s}", .{instr}) catch return;
-            pos.* += dis_line.len;
-        }
-    }
-
-    var next_buf: [64]u8 = undefined;
-    const next_expr = std.fmt.bufPrint(&next_buf, "dis.next(0x{X})\x00", .{cip}) catch return;
-    const next_addr = bridge.valFromString(@ptrCast(next_expr.ptr));
-    if (next_addr != 0 and next_addr != cip) {
-        var text_buf2: [256]u8 = std.mem.zeroes([256]u8);
-        if (gui_fn(next_addr, &text_buf2) != 0) {
-            const next_instr = bridge.cstrSlice(&text_buf2);
-            if (next_instr.len > 0) {
-                const next_line = std.fmt.bufPrint(out[pos.*..], "\nNext: 0x{X}  {s}", .{ next_addr, next_instr }) catch return;
-                pos.* += next_line.len;
-            }
-        }
-    }
+    var info: bridge.BASIC_INSTRUCTION_INFO = undefined;
+    if (!bridge.instructionAt(cip, &info)) return;
+    const line = std.fmt.bufPrint(out[pos.*..], "\nInstruction: {s}", .{bridge.cstrSlice(&info.instruction)}) catch return;
+    pos.* += line.len;
+    const next = std.math.add(usize, cip, @intCast(info.size)) catch return;
+    if (!bridge.instructionAt(next, &info)) return;
+    const next_line = std.fmt.bufPrint(out[pos.*..], "\nNext: 0x{X}  {s}", .{ next, bridge.cstrSlice(&info.instruction) }) catch return;
+    pos.* += next_line.len;
 }
 
 // ── StepInto (F7) ───────────────────────────────────────────────────
 fn stepInto(_: ?std.json.Value, out: []u8) ToolResult {
-    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    if (bridge.isRunning()) return errResult(out, "Error: Target is running. Pause first.");
-    _ = bridge.cmdExec("sti");
-    Sleep(100);
-    var pos: usize = 0;
-    const hdr = std.fmt.bufPrint(out[pos..], "Stepped into.", .{}) catch return errResult(out, "Error");
-    pos += hdr.len;
-    appendStepContext(out, &pos);
-    return .{ .text = out[0..pos] };
+    return singleStep(out, "sti", "Stepped into.");
 }
 
 // ── StepOver (F8) ───────────────────────────────────────────────────
 fn stepOver(_: ?std.json.Value, out: []u8) ToolResult {
+    return singleStep(out, "sto", "Stepped over.");
+}
+
+fn singleStep(out: []u8, command: [*:0]const u8, message: []const u8) ToolResult {
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
     if (bridge.isRunning()) return errResult(out, "Error: Target is running. Pause first.");
-    _ = bridge.cmdExec("sto");
-    Sleep(100);
-    var pos: usize = 0;
-    const hdr = std.fmt.bufPrint(out[pos..], "Stepped over.", .{}) catch return errResult(out, "Error");
-    pos += hdr.len;
-    appendStepContext(out, &pos);
-    return .{ .text = out[0..pos] };
+    const before = instance.pauseCount();
+    if (!bridge.cmdExecDirect(command)) return errResult(out, "The debugger rejected the step.");
+    const start = GetTickCount64();
+    while (GetTickCount64() - start < 5000) {
+        if (instance.cancelled() or !bridge.isDebugging()) return errResult(out, "The session ended during the step.");
+        if (instance.pauseCount() != before and !bridge.isRunning()) {
+            @memcpy(out[0..message.len], message);
+            var pos = message.len;
+            appendStepContext(out, &pos);
+            return .{ .text = out[0..pos] };
+        }
+        Sleep(10);
+    }
+    return errResult(out, "The step was issued. The next pause was not observed within five seconds.");
 }
 
 // ── StepOut (Ctrl+F9) ───────────────────────────────────────────────
@@ -1464,9 +1452,14 @@ fn pauseDebug(_: ?std.json.Value, out: []u8) ToolResult {
 // ── StopDebug ───────────────────────────────────────────────────────
 fn stopDebug(_: ?std.json.Value, out: []u8) ToolResult {
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
-    _ = bridge.cmdExec("stop");
-    Sleep(500);
-    return result(out, if (!bridge.isDebugging()) "Debug session terminated." else "Stop command sent.");
+    const generation = instance.targetGeneration();
+    if (!bridge.cmdExec("stop")) return errResult(out, "Error: Could not queue stop.");
+    const start = GetTickCount64();
+    while (GetTickCount64() - start < 500) {
+        if (instance.ended(generation) and !bridge.isDebugging()) return result(out, "Debug session terminated.");
+        Sleep(10);
+    }
+    return result(out, "Stop requested.");
 }
 
 // ── RestartDebug ────────────────────────────────────────────────────
@@ -1474,9 +1467,9 @@ fn restartDebug(_: ?std.json.Value, out: []u8) ToolResult {
     if (!bridge.isDebugging())
         return errResult(out, "Error: No active debug session.");
 
-    const path = main.getCurrentDebuggeePath();
-    if (path.len == 0)
-        return errResult(out, "Error: Current debuggee path is unknown.");
+    var path_buf: [1024]u8 = undefined;
+    const path = instance.copyTargetPath(&path_buf) orelse
+        return errResult(out, "Error: Current debuggee path is unknown or too long.");
 
     const old_pid = bridge.valFromString("$pid");
 
@@ -1529,14 +1522,11 @@ fn setBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
     const target = getParamAddr(params, "target", &target_buf) orelse
         return errResult(out, "Error: target is required.");
     const addr = resolveAddr(target);
-    var cmd_buf: [512]u8 = undefined;
-    const cmd = std.fmt.bufPrint(&cmd_buf, "bp {s}\x00", .{target}) catch
-        return errResult(out, "Error: target too long.");
-    if (!bridge.cmdExec(@ptrCast(cmd.ptr)))
-        return errResult(out, "Error: Failed to set breakpoint.");
-    if (addr != 0 and !waitBpType(addr, BP_NORMAL, true, BP_VERIFY_TIMEOUT_MS))
-        return fmtErr(out, "Error: breakpoint was not created at '{s}'.", .{target});
-    return result(out, "Breakpoint set.");
+    if (addr == 0) return fmtErr(out, "Error: Could not resolve '{s}'.", .{target});
+    var bp: bridge.BRIDGEBP = undefined;
+    if (!debuggerCommand("bp 0x{X}", .{addr}) or !copyBpRecord(BP_NORMAL, addr, &bp) or bp.enabled == 0)
+        return fmtErr(out, "Error: Failed to set a software breakpoint at 0x{X}.", .{addr});
+    return fmtResult(out, "Breakpoint set at 0x{X}.", .{addr});
 }
 
 // ── DeleteBreakpoint ────────────────────────────────────────────────
@@ -1546,34 +1536,16 @@ fn deleteBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
         return errResult(out, "Error: target is required.");
     const addr = resolveAddr(target);
     if (addr == 0) return fmtErr(out, "Error: Could not resolve '{s}'.", .{target});
-    if (!anyBpAt(addr))
-        return fmtResult(out, "No breakpoint at '{s}' (nothing to delete).", .{target});
-
-    if (bpHasType(addr, BP_HARDWARE)) {
-        var cmd_buf: [512]u8 = undefined;
-        const cmd = std.fmt.bufPrint(&cmd_buf, "bphwc {s}\x00", .{target}) catch
-            return errResult(out, "Error: target too long.");
-        _ = bridge.cmdExec(@ptrCast(cmd.ptr));
-        if (!waitBpType(addr, BP_HARDWARE, false, BP_VERIFY_TIMEOUT_MS))
-            return fmtErr(out, "Error: hardware breakpoint at '{s}' could not be deleted.", .{target});
+    if (bridge.DbgGetBpList == null) return errResult(out, "Error: Breakpoint list unavailable.");
+    var deleted = false;
+    for (breakpoint_families) |fam| {
+        var bp: bridge.BRIDGEBP = undefined;
+        if (!copyBpRecord(fam.kind, addr, &bp)) continue;
+        if (!debuggerCommand("{s} 0x{X}", .{ fam.clear, addr }) or copyBpRecord(fam.kind, addr, &bp))
+            return fmtErr(out, "Error: Failed to delete {s} breakpoint at 0x{X}.", .{ fam.name, addr });
+        deleted = true;
     }
-    if (bpHasType(addr, BP_NORMAL)) {
-        var cmd_buf: [512]u8 = undefined;
-        const cmd = std.fmt.bufPrint(&cmd_buf, "bc {s}\x00", .{target}) catch
-            return errResult(out, "Error: target too long.");
-        _ = bridge.cmdExec(@ptrCast(cmd.ptr));
-        if (!waitBpType(addr, BP_NORMAL, false, BP_VERIFY_TIMEOUT_MS))
-            return fmtErr(out, "Error: software breakpoint at '{s}' could not be deleted.", .{target});
-    }
-    if (bpHasType(addr, BP_MEMORY)) {
-        var cmd_buf: [512]u8 = undefined;
-        const cmd = std.fmt.bufPrint(&cmd_buf, "bpmc {s}\x00", .{target}) catch
-            return errResult(out, "Error: target too long.");
-        _ = bridge.cmdExec(@ptrCast(cmd.ptr));
-        if (!waitBpType(addr, BP_MEMORY, false, BP_VERIFY_TIMEOUT_MS))
-            return fmtErr(out, "Error: memory breakpoint at '{s}' could not be deleted.", .{target});
-    }
-    return result(out, "Breakpoint deleted.");
+    return if (deleted) result(out, "Breakpoint deleted.") else fmtResult(out, "No breakpoint at 0x{X} (nothing to delete).", .{addr});
 }
 
 // ── GetAllRegisters ─────────────────────────────────────────────────
@@ -1739,44 +1711,25 @@ fn disassemble(params: ?std.json.Value, out: []u8) ToolResult {
     if (addr == 0 and !std.mem.eql(u8, addr_str, "0"))
         return fmtErr(out, "Error: Could not resolve '{s}'.", .{addr_str});
 
-    const gui_fn = bridge.GuiGetDisassembly;
     var pos: usize = 0;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        var next_expr_buf: [64]u8 = undefined;
-        const next_expr = std.fmt.bufPrint(&next_expr_buf, "dis.next(0x{X})\x00", .{addr}) catch break;
-        const next_addr = bridge.valFromString(@ptrCast(next_expr.ptr));
-        if (next_addr == 0 or next_addr == addr) break;
-
-        const inst_len = next_addr - addr;
-        const read_len = @min(inst_len, 16);
+        var info: bridge.BASIC_INSTRUCTION_INFO = undefined;
+        if (!bridge.instructionAt(addr, &info)) break;
+        const read_len: usize = @intCast(info.size);
 
         var bytes: [16]u8 = undefined;
         var hex_buf: [48]u8 = undefined;
         var bpos: usize = 0;
-        if (bridge.memRead(addr, bytes[0..read_len])) {
-            for (0..read_len) |j| {
-                const h = std.fmt.bufPrint(hex_buf[bpos..], "{X:0>2} ", .{bytes[j]}) catch break;
-                bpos += h.len;
-            }
+        if (!bridge.memRead(addr, bytes[0..read_len])) break;
+        for (0..read_len) |j| {
+            const h = std.fmt.bufPrint(hex_buf[bpos..], "{X:0>2} ", .{bytes[j]}) catch break;
+            bpos += h.len;
         }
 
-        var text_buf: [256]u8 = std.mem.zeroes([256]u8);
-        var instr_text: []const u8 = "";
-        if (gui_fn) |f| {
-            if (f(addr, &text_buf) != 0) {
-                instr_text = bridge.cstrSlice(&text_buf);
-            }
-        }
-
-        if (instr_text.len > 0) {
-            const line = std.fmt.bufPrint(out[pos..], "0x{X}: {s}| {s}\n", .{ addr, hex_buf[0..bpos], instr_text }) catch break;
-            pos += line.len;
-        } else {
-            const line = std.fmt.bufPrint(out[pos..], "0x{X}: {s}\n", .{ addr, hex_buf[0..bpos] }) catch break;
-            pos += line.len;
-        }
-        addr = next_addr;
+        const line = std.fmt.bufPrint(out[pos..], "0x{X}: {s}| {s}\n", .{ addr, hex_buf[0..bpos], bridge.cstrSlice(&info.instruction) }) catch break;
+        pos += line.len;
+        addr = std.math.add(usize, addr, read_len) catch break;
     }
     if (pos == 0) return errResult(out, "Error: Failed to disassemble.");
     return .{ .text = out[0..pos] };
@@ -1826,9 +1779,8 @@ fn listBreakpoints(_: ?std.json.Value, out: []u8) ToolResult {
     const f = bridge.DbgGetBpList orelse return errResult(out, "Error: Breakpoint list not available.");
 
     var pos: usize = 0;
-    formatBps(f, 1, "Normal", out, &pos);
-    formatBps(f, 2, "Hardware", out, &pos);
-    formatBps(f, 4, "Memory", out, &pos);
+    if (!formatBps(f, BP_NORMAL, "Normal", out, &pos) or !formatBps(f, BP_HARDWARE, "Hardware", out, &pos) or
+        !formatBps(f, BP_MEMORY, "Memory", out, &pos)) return errResult(out, "Error: Breakpoint list exceeds response capacity.");
     if (pos == 0) return result(out, "No breakpoints set.");
     return .{ .text = out[0..pos] };
 }
@@ -1842,14 +1794,15 @@ const BP_HARDWARE: u32 = 2;
 const BP_MEMORY: u32 = 4;
 const BP_VERIFY_TIMEOUT_MS: u64 = 2000;
 const BP_POLL_INTERVAL_MS: u64 = 100;
+const breakpoint_families = [_]struct { kind: c_int, clear: [:0]const u8, name: []const u8 }{
+    .{ .kind = BP_NORMAL, .clear = "bc", .name = "software" },
+    .{ .kind = BP_HARDWARE, .clear = "bphwc", .name = "hardware" },
+    .{ .kind = BP_MEMORY, .clear = "bpmc", .name = "memory" },
+};
 
 fn bpHasType(addr: usize, flag: u32) bool {
-    const f = bridge.DbgGetBpxTypeAt orelse return false;
-    return (@intFromEnum(f(addr)) & flag) != 0;
-}
-
-fn anyBpAt(addr: usize) bool {
-    return bpHasType(addr, BP_NORMAL | BP_HARDWARE | BP_MEMORY);
+    var bp: bridge.BRIDGEBP = undefined;
+    return copyBpRecord(@intCast(flag), addr, &bp);
 }
 
 fn waitBpType(addr: usize, flag: u32, want_present: bool, timeout_ms: u64) bool {
@@ -1902,27 +1855,14 @@ fn waitBpTextField(bptype: c_int, addr: usize, field: BpTextField, expect: []con
     }
 }
 
-fn bpTypeListEmpty(bptype: c_int) bool {
-    const f = bridge.DbgGetBpList orelse return true;
+fn bpCount(f: anytype, bptype: c_int) usize {
     var bpmap: bridge.BPMAP = undefined;
-    if (f(bptype, &bpmap) == 0) return true;
-    const empty = bpmap.count <= 0;
-    if (!empty) {
-        if (bridge.BridgeFree) |free| free(@ptrCast(bpmap.bp));
-    }
-    return empty;
+    if (f(bptype, &bpmap) <= 0) return 0;
+    defer if (bridge.BridgeFree) |free| free(@ptrCast(bpmap.bp));
+    return @intCast(bpmap.count);
 }
 
-fn waitBpTypeListEmpty(bptype: c_int, timeout_ms: u64) bool {
-    const deadline = GetTickCount64() + timeout_ms;
-    while (true) {
-        if (bpTypeListEmpty(bptype)) return true;
-        if (GetTickCount64() >= deadline) return bpTypeListEmpty(bptype);
-        Sleep(BP_POLL_INTERVAL_MS);
-    }
-}
-
-fn formatBps(f: anytype, bptype: c_int, type_name: []const u8, out: []u8, pos: *usize) void {
+fn formatBps(f: anytype, bptype: c_int, type_name: []const u8, out: []u8, pos: *usize) bool {
     var bpmap: bridge.BPMAP = undefined;
     if (f(bptype, &bpmap) != 0 and bpmap.count > 0) {
         defer if (bridge.BridgeFree) |free| free(@ptrCast(bpmap.bp));
@@ -1933,10 +1873,11 @@ fn formatBps(f: anytype, bptype: c_int, type_name: []const u8, out: []u8, pos: *
             const bp_name = bridge.cstrSlice(&bp.name);
             const bp_mod = bridge.cstrSlice(&bp.mod);
             const enabled: []const u8 = if (bp.enabled != 0) "enabled" else "disabled";
-            const line = std.fmt.bufPrint(out[pos.*..], "[{s}] 0x{X} {s}!{s} ({s})\n", .{ type_name, bp.addr, bp_mod, bp_name, enabled }) catch return;
+            const line = std.fmt.bufPrint(out[pos.*..], "[{s}] 0x{X} {s}!{s} ({s})\n", .{ type_name, bp.addr, bp_mod, bp_name, enabled }) catch return false;
             pos.* += line.len;
         }
     }
+    return true;
 }
 
 // ── GetMemoryMap ───────────────────────────────────────────────────
@@ -2063,6 +2004,19 @@ fn switchThread(params: ?std.json.Value, out: []u8) ToolResult {
         return errResult(out, "Error: invalid threadId.");
     const ok = bridge.cmdExec(@ptrCast(cmd.ptr));
     return fmtResult(out, "{s}", .{if (ok) "Thread switched." else "Failed to switch thread."});
+}
+
+fn threadCommand(params: ?std.json.Value, out: []u8, comptime command: []const u8, success: []const u8) ToolResult {
+    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
+    const tid = std.math.cast(u32, getParamInt(params, "threadId") orelse 0) orelse 0;
+    if (tid == 0) return errResult(out, "Error: Expected a positive 32-bit threadId.");
+    if (!debuggerCommand(command ++ " 0x{X}", .{tid})) return fmtErr(out, "Error: {s} rejected thread {d}.", .{ command, tid });
+    if (comptime std.mem.eql(u8, command, "switchthread")) {
+        const handle = bridge.DbgGetThreadHandle() orelse return errResult(out, "Error: No selected thread.");
+        const selected = GetThreadId(handle);
+        if (selected != tid) return fmtErr(out, "Error: x64dbg kept thread {d} selected after requesting {d}.", .{ selected, tid });
+    }
+    return result(out, success);
 }
 
 // ── AttachProcess ──────────────────────────────────────────────────
@@ -2264,6 +2218,45 @@ fn getPatches(_: ?std.json.Value, out: []u8) ToolResult {
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
     const ok = bridge.cmdExec("patchlist\x00");
     return fmtResult(out, "{s}", .{if (ok) "Patch list displayed in x64dbg Patches window." else "Command failed."});
+}
+
+fn patchList(out: []u8, restore: bool) ToolResult {
+    if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
+    if (restore and bridge.isRunning()) return errResult(out, "Error: Pause the target before restoring patches.");
+    const get = bridge.DbgFunctions orelse return errResult(out, "Error: Patch API unavailable.");
+    const api = get();
+    var size: usize = 0;
+    if (!api.patchEnum(null, &size) or size % @sizeOf(bridge.PatchInfo) != 0) return errResult(out, "Error: Cannot enumerate patches.");
+    // Pass null for the second size argument so x64dbg honors the capacity
+    // captured on this thread, even if another thread adds a patch.
+    const items = std.heap.page_allocator.alloc(bridge.PatchInfo, @max(1, size / @sizeOf(bridge.PatchInfo))) catch return errResult(out, "Error: Out of memory.");
+    defer std.heap.page_allocator.free(items);
+    @memset(items, std.mem.zeroes(bridge.PatchInfo));
+    if (!api.patchEnum(items.ptr, null)) return errResult(out, "Error: Cannot read the patch list.");
+    var count: usize = 0;
+    var pos: usize = 0;
+    defer if (restore and count != 0) {
+        if (bridge.GuiUpdatePatches) |update| update();
+    };
+    for (items) |*item| {
+        if (item.addr == 0) continue;
+        if (restore) {
+            var byte: [1]u8 = undefined;
+            // The SDK forgets a patch even if its internal write fails. Keep
+            // the record until the original byte can be read back.
+            if (!bridge.memWrite(item.addr, &.{item.oldbyte}) or !bridge.memRead(item.addr, &byte) or
+                byte[0] != item.oldbyte or !api.patchRestore(item.addr))
+                return fmtErr(out, "Error: Could not restore 0x{X} ({d} bytes already restored).", .{ item.addr, count });
+        } else {
+            const line = std.fmt.bufPrint(out[pos..], "0x{X}  {X:0>2} -> {X:0>2}  {s}\n", .{ item.addr, item.oldbyte, item.newbyte, bridge.cstrSlice(&item.module) }) catch
+                return fmtErr(out, "Error: Patch list exceeds response capacity ({d} bytes of patch records).", .{size});
+            pos += line.len;
+        }
+        count += 1;
+    }
+    if (count == 0) return result(out, "No patches.");
+    if (restore) return fmtResult(out, "Restored {d} patched byte(s).", .{count});
+    return .{ .text = out[0..pos] };
 }
 
 // ── Helpers (new tools) ───────────────────────────────────────────
@@ -2732,17 +2725,12 @@ fn traceInto(params: ?std.json.Value, out: []u8) ToolResult {
         count = @intCast(@min(@max(c, 1), 100));
     }
 
-    const gui_fn = bridge.GuiGetDisassembly;
     var pos: usize = 0;
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const cip = bridge.valFromString("cip\x00");
-        var text_buf: [256]u8 = std.mem.zeroes([256]u8);
-        var instr: []const u8 = "";
-        if (gui_fn) |gd| {
-            if ((@as(u32, @bitCast(gd(cip, &text_buf))) & 0xFF) != 0)
-                instr = bridge.cstrSlice(&text_buf);
-        }
+        var info: bridge.BASIC_INSTRUCTION_INFO = undefined;
+        const instr = if (bridge.instructionAt(cip, &info)) bridge.cstrSlice(&info.instruction) else "";
         const line = std.fmt.bufPrint(out[pos..], "0x{X}: {s}\n", .{ cip, instr }) catch break;
         pos += line.len;
         _ = bridge.cmdExec("sti\x00");
@@ -3174,35 +3162,15 @@ fn toggleBreakpoint(params: ?std.json.Value, out: []u8) ToolResult {
 fn deleteAllBreakpoints(_: ?std.json.Value, out: []u8) ToolResult {
     if (!bridge.isDebugging()) return errResult(out, "Error: No active debug session.");
 
-    const families = [_]struct { bptype: c_int, cmd: []const u8, name: []const u8 }{
-        .{ .bptype = 1, .cmd = "bc", .name = "software" },
-        .{ .bptype = 2, .cmd = "bphwc", .name = "hardware" },
-        .{ .bptype = 4, .cmd = "bpmc", .name = "memory" },
-    };
-
     var deleted: [3]usize = .{ 0, 0, 0 };
     const f = bridge.DbgGetBpList orelse return errResult(out, "Error: Breakpoint list not available.");
-
-    for (families, 0..) |fam, idx| {
-        var bpmap: bridge.BPMAP = undefined;
-        if (f(fam.bptype, &bpmap) == 0 or bpmap.count <= 0) continue;
-        const count: usize = @intCast(bpmap.count);
-        var addrs: [128]usize = undefined;
-        const n = @min(count, addrs.len);
-        var i: usize = 0;
-        while (i < n) : (i += 1) addrs[i] = bpmap.bp[i].addr;
-        if (bridge.BridgeFree) |free| free(@ptrCast(bpmap.bp));
-
-        i = 0;
-        while (i < n) : (i += 1) {
-            var cmd_buf: [128]u8 = undefined;
-            const cmd = std.fmt.bufPrint(&cmd_buf, "{s} 0x{X}\x00", .{ fam.cmd, addrs[i] }) catch continue;
-            _ = bridge.cmdExec(@ptrCast(cmd.ptr));
-            deleted[idx] += 1;
-        }
-        if (!waitBpTypeListEmpty(fam.bptype, BP_VERIFY_TIMEOUT_MS)) {
-            return fmtErr(out, "Error: {s} breakpoints not fully removed.", .{fam.name});
-        }
+    for (breakpoint_families, 0..) |fam, idx| {
+        deleted[idx] = bpCount(f, fam.kind);
+        if (deleted[idx] == 0) continue;
+        const ok = bridge.cmdExecDirect(fam.clear);
+        const left = bpCount(f, fam.kind);
+        if (!ok or left != 0)
+            return fmtErr(out, "Error: Failed to clear {s} breakpoints ({d} remaining).", .{ fam.name, left });
     }
 
     return fmtResult(out, "All breakpoints deleted (verified): {} software, {} hardware, {} memory.", .{ deleted[0], deleted[1], deleted[2] });
@@ -3252,31 +3220,14 @@ fn disassembleFunction(params: ?std.json.Value, out: []u8) ToolResult {
         pos += hdr.len;
     }
 
-    const gui_fn = bridge.GuiGetDisassembly;
     var current = func_start;
     var count: usize = 0;
     while (current <= func_end and count < 500) : (count += 1) {
-        var next_buf: [64]u8 = undefined;
-        const next_expr = std.fmt.bufPrint(&next_buf, "dis.next(0x{X})\x00", .{current}) catch break;
-        const next_addr = bridge.valFromString(@ptrCast(next_expr.ptr));
-        if (next_addr == 0 or next_addr == current) break;
-
-        var text_buf: [256]u8 = std.mem.zeroes([256]u8);
-        var instr_text: []const u8 = "";
-        if (gui_fn) |f| {
-            if (f(current, &text_buf) != 0) {
-                instr_text = bridge.cstrSlice(&text_buf);
-            }
-        }
-
-        if (instr_text.len > 0) {
-            const line = std.fmt.bufPrint(out[pos..], "0x{X}  {s}\n", .{ current, instr_text }) catch break;
-            pos += line.len;
-        } else {
-            const line = std.fmt.bufPrint(out[pos..], "0x{X}\n", .{current}) catch break;
-            pos += line.len;
-        }
-        current = next_addr;
+        var info: bridge.BASIC_INSTRUCTION_INFO = undefined;
+        if (!bridge.instructionAt(current, &info)) break;
+        const line = std.fmt.bufPrint(out[pos..], "0x{X}  {s}\n", .{ current, bridge.cstrSlice(&info.instruction) }) catch break;
+        pos += line.len;
+        current = std.math.add(usize, current, @intCast(info.size)) catch break;
     }
 
     if (pos == 0) return errResult(out, "Error: Could not disassemble function.");
@@ -3831,9 +3782,8 @@ fn traceOver(params: ?std.json.Value, out: []u8) ToolResult {
         while (bridge.isRunning()) Sleep(10);
 
         const cip = bridge.valFromString("cip");
-        var dis_buf: [256]u8 = undefined;
-        const has_dis = if (bridge.GuiGetDisassembly) |f| f(cip, &dis_buf) != 0 else false;
-        const dis_text = if (has_dis) bridge.cstrSlice(&dis_buf) else "???";
+        var info: bridge.BASIC_INSTRUCTION_INFO = undefined;
+        const dis_text = if (bridge.instructionAt(cip, &info)) bridge.cstrSlice(&info.instruction) else "???";
         const line = std.fmt.bufPrint(out[pos..], "0x{X}: {s}\n", .{ cip, dis_text }) catch break;
         pos += line.len;
     }
