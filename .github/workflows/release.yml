@@ -174,7 +174,7 @@ jobs:
             fi
           else
             cat > "$RUNNER_TEMP/notes.md" <<EOF
-          在 64 位 Windows 上下载 \`x64dbg-multi-mcp-${TAG}-windows-x64.zip\` 并解压。包内包含 stdio 路由器、x32/x64 插件和匹配的调试器。安装命令、多实例示例和 GUI 配置见 [中文部署指南](https://github.com/${GH_REPO}/blob/${TAG}/README.md#deployment)。
+          在 64 位 Windows 上下载 \`x64dbg-multi-mcp-${TAG}-windows-x64.zip\` 并解压。包内包含 stdio 路由器、x32/x64 插件和匹配的调试器。[如何连接 MCP 客户端](https://github.com/${GH_REPO}/blob/${TAG}/README.md#deployment)
 
           \`SHA256SUMS.txt\` 可用于验证两个压缩包。\`x64dbg-patched-source-${TAG}.zip\` 包含构建本版调试器所用的源码、子模块及翻译源文件。
           EOF

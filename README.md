@@ -19,99 +19,9 @@ x64dbg-MCP Server connects an MCP client to x32dbg and x64dbg. One native Window
 
 ## Deployment
 
-### 1. 下载并解压
-
-在 64 位 Windows 上打开 [Releases](https://github.com/BugMasterLab/x64dbg-multi-mcp/releases/latest)。日常使用下载 `x64dbg-multi-mcp-v版本号-windows-x64.zip`。同一包支持 32 位和 64 位目标。`SHA256SUMS.txt` 提供校验值，`x64dbg-patched-source-v版本号.zip` 提供本版调试器和翻译的构建源码。运行便携包只需要解压，无需安装编译器。
-
-也可以在 **PowerShell** 中运行以下命令。它会下载当前发行版，先核对 SHA-256，再解压到当前用户目录下以版本号命名的文件夹。
-
-```powershell
-$repo = 'BugMasterLab/x64dbg-multi-mcp'
-$release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest"
-$tag = $release.tag_name
-$name = "x64dbg-multi-mcp-$tag-windows-x64.zip"
-$download = Join-Path $env:TEMP $name
-$asset = $release.assets | Where-Object name -eq $name
-$checks = $release.assets | Where-Object name -eq 'SHA256SUMS.txt'
-$headers = @{ Accept = 'application/octet-stream'; 'X-GitHub-Api-Version' = '2022-11-28' }
-Invoke-WebRequest -Uri $asset.url -Headers $headers -OutFile $download -UseBasicParsing
-$sums = (Invoke-WebRequest -Uri $checks.url -Headers $headers -UseBasicParsing).Content
-if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
-$line = $sums -split '\r?\n' | Where-Object { $_.EndsWith("  $name") }
-if (!$line -or (Get-FileHash $download -Algorithm SHA256).Hash -ne ($line -split '  ')[0]) {
-    throw "文件校验失败，请重新下载 $name"
-}
-$install = Join-Path $env:LOCALAPPDATA "Programs\x64dbg-multi-mcp\$tag"
-Expand-Archive -LiteralPath $download -DestinationPath $install
-$router = (Resolve-Path (Join-Path $install 'x64dbg-mcp-router.exe')).Path
-$router
-```
-
-手工解压时也请保留目录结构。根目录包含 `x64dbg-mcp-router.exe` 和 `x96dbg.exe`。`x32\`、`x64\` 各自包含 `headless.exe`、调试引擎、GUI 程序和插件。插件路径分别是 `x32\plugins\x64dbg-MCP-Server.dp32` 和 `x64\plugins\x64dbg-MCP-Server.dp64`。
-
-### 2. 把路由器接入 MCP 客户端
-
-**Codex** 用户可以接着在同一个 PowerShell 中运行以下两条命令。手工解压的用户先将 `$router` 赋值为自己解压出的路由器完整路径。
-
-```powershell
-codex mcp add x64dbg -- "$router"
-codex mcp get x64dbg
-```
-
-确认输出显示 `stdio`，且 `command` 指向刚解压的 EXE。打开新的 Codex 会话，然后让它“用 x64dbg 列出调试实例”。首次返回 `{"instances":[]}` 表示连接成功，当前没有打开的目标。
-
-**其他支持 stdio 的客户端**可以使用下面的 JSON。将 `command` 改为实际绝对路径，保存配置并重新连接。客户端会自行启动路由器。若单独放置路由器，可添加 `args` 指向同时包含 `x32` 和 `x64` 的运行时根目录，见 [stdio 参数](#local-stdio-router)。
-
-```json
-{
-  "mcpServers": {
-    "x64dbg": {
-      "type": "stdio",
-      "command": "C:\\Tools\\x64dbg-multi-mcp\\x64dbg-mcp-router.exe"
-    }
-  }
-}
-```
-
-### 3. 用计算器和记事本验证双开
-
-可以直接在客户端输入下面这句话。将 `C:\Windows` 换成机器上实际的 Windows 目录。
-
-> 用 x64dbg 同时无头打开 `C:\Windows\System32\calc.exe` 和 `C:\Windows\System32\notepad.exe`。列出各自的实例 ID、PID 和暂停地址。对记事本单步一次，再读取两个会话的状态，最后关闭这两个会话。
-
-客户端会为每个绝对路径调用一次 `open_headless`。成功时应得到两个不同的 `instance_id` 和 `target_pid`，初始状态均为 `PAUSED`。随后按各自的 ID 调用 `GetDebugState`、`StepOver` 或 `ListBreakpoints`。`close_headless` 关闭当前客户端创建的指定会话。stdio 连接退出时，路由器也会回收其余自有会话。
-
-### 4. 使用 GUI 的高级断点
-
-无头 stdio 接口提供 **16 项工具**，支持设置、列出和删除普通软件断点。硬件、内存、条件和异常断点通过 GUI 插件的 **80 项 HTTP/SSE 工具**使用。
-
-1. 双击 `x64\x64dbg.exe` 或 `x32\x32dbg.exe`，在 **Plugins → x64dbg-MCP Server → Configure standalone HTTP...** 中确认回环地址 `127.0.0.1` 并复制令牌。
-2. 点击 **Start standalone HTTP server**。默认端口是 x64 的 `9094` 和 x32 的 `9095`。同时启动同一架构的两个独立 HTTP 服务时，为第二个选择另一个端口。
-3. 在客户端新增 HTTP 连接，地址填 `http://127.0.0.1:9094/` 或 `http://127.0.0.1:9095/`，请求头填 `Authorization: Bearer 实际令牌`。SSE 客户端使用同一地址下的 `/sse`。完整配置见 [HTTP/SSE 示例](#standalone-http-and-sse)。
-
-### 故障排查与升级
-
-| 现象 | 处理方法 |
-| --- | --- |
-| `HeadlessHostMissing` 或 `InstancePluginMissing` | 检查目标架构对应的 `headless.exe` 及 `plugins\` 文件。重新完整解压便携包，核对 `--x64dbg-dir` 指向的目录。 |
-| `InstanceIdRequired` 或 `StaleInstanceId` | 调用 `list_instances`，取目标当前的 `instance_id` 并传给下一次调用。切换目标或目标退出后，ID 会改变。 |
-| `FirstPauseTimedOut` | 打开失败响应中的 `Host log`，核对目标路径、架构及宿主启动错误。运行日志保存在 `%LOCALAPPDATA%\x64dbg-multi-mcp\logs`。 |
-| HTTP 返回 `401` | 重新复制对应 GUI 实例的令牌，并更新客户端的 `Authorization` 请求头。 |
-| 更新版本 | 解压到新目录，关闭旧的调试会话，将客户端的 `command` 指向新版，再用上面的双开示例验证。旧版本目录可以保留作回退。 |
-| 移除 Codex 登记 | 关闭调试会话，执行 `codex mcp remove x64dbg`。手工配置的客户端可删除相应 MCP 条目。 |
-
-### Build the matching engine DLLs
-
-In an x64dbg source checkout with its submodules, check out `f3d3994e8e66f5ea9b605b831253209a522934d0` and run `git submodule update --init --recursive`. Apply this project's [breakpoint list patch](patches/x64dbg-breakpoint-list.patch) with `git apply` from the x64dbg source root.
-
-For a custom installation, run the following commands in an x64 Visual Studio Developer PowerShell, then repeat in an x86 Developer PowerShell with `build-x32` as the build directory. The portable release already contains both engines.
-
-```powershell
-cmake -S . -B build-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_UNITY_BUILD=ON -DCMAKE_UNITY_BUILD_BATCH_SIZE=6
-cmake --build build-x64 --target dbg
-```
-
-Copy `bin/x64/x64dbg.dll` to the extracted distribution's `x64/` directory and `bin/x32/x32dbg.dll` to `x32/`. The patch changes the way the engine enumerates existing breakpoints for the GUI. It preserves the identifiers that the debugger assigned when it recorded each breakpoint.
+1. 在 64 位 Windows 上，下载文件名以 `-windows-x64.zip` 结尾的便携包，完整解压到固定目录。[下载便携包](https://github.com/BugMasterLab/x64dbg-multi-mcp/releases/latest)
+2. 在 MCP 客户端添加本地 `stdio` 服务，将 `command` 设为解压目录中 `x64dbg-mcp-router.exe` 的绝对路径，保存后重新连接。[配置示例](#local-stdio-router)
+3. 对客户端说“用 x64dbg 列出调试实例”。收到实例列表就表示连接成功，还没打开程序时列表可以为空。
 
 
 ## Usage
@@ -303,6 +213,17 @@ A Bearer token is auto-generated on first run and required on every request. The
 
 Changes take effect immediately — the server auto-restarts on save. Config is persisted to `mcp_config.json` next to the x64dbg executable.
 
+### 故障排查与升级
+
+| 现象 | 处理方法 |
+| --- | --- |
+| `HeadlessHostMissing` 或 `InstancePluginMissing` | 检查目标架构对应的 `headless.exe` 及 `plugins\` 文件。重新完整解压便携包，核对 `--x64dbg-dir` 指向的目录。 |
+| `InstanceIdRequired` 或 `StaleInstanceId` | 调用 `list_instances`，取目标当前的 `instance_id` 并传给下一次调用。切换目标或目标退出后，ID 会改变。 |
+| `FirstPauseTimedOut` | 打开失败响应中的 `Host log`，核对目标路径、架构及宿主启动错误。运行日志保存在 `%LOCALAPPDATA%\x64dbg-multi-mcp\logs`。 |
+| HTTP 返回 `401` | 重新复制对应 GUI 实例的令牌，并更新客户端的 `Authorization` 请求头。 |
+| 更新版本 | 解压到新目录，关闭旧的调试会话，将客户端的 `command` 指向新版，再重新连接。旧版本目录可以保留作回退。 |
+| 移除 Codex 登记 | 关闭调试会话，执行 `codex mcp remove x64dbg`。手工配置的客户端可删除相应 MCP 条目。 |
+
 
 ## Building
 
@@ -339,6 +260,19 @@ foreach ($arch in 'x32','x64') {
     python tests/breakpoint_stress.py --arch $arch --runtime 'C:\Tools\x64dbg\release' --zig zig
 }
 ```
+
+### Build the matching engine DLLs
+
+In an x64dbg source checkout with its submodules, check out `f3d3994e8e66f5ea9b605b831253209a522934d0` and run `git submodule update --init --recursive`. Apply this project's [breakpoint list patch](patches/x64dbg-breakpoint-list.patch) with `git apply` from the x64dbg source root.
+
+For a custom installation, run the following commands in an x64 Visual Studio Developer PowerShell, then repeat in an x86 Developer PowerShell with `build-x32` as the build directory. The portable release already contains both engines.
+
+```powershell
+cmake -S . -B build-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_UNITY_BUILD=ON -DCMAKE_UNITY_BUILD_BATCH_SIZE=6
+cmake --build build-x64 --target dbg
+```
+
+Copy `bin/x64/x64dbg.dll` to the extracted distribution's `x64/` directory and `bin/x32/x32dbg.dll` to `x32/`. The patch changes the way the engine enumerates existing breakpoints for the GUI. It preserves the identifiers that the debugger assigned when it recorded each breakpoint.
 
 ## Release
 
